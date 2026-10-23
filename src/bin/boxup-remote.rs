@@ -259,6 +259,7 @@ async fn handle(cli: Cli, request: UiRequest) -> Result<boxup::ui::UiEnvelope> {
                     record_seed: Some(request_id.clone()),
                     item: None,
                     label,
+                    remap: None,
                 },
                 |_| {},
             )

@@ -33,7 +33,7 @@ use super::verify::verify_extracted_manifest;
 use super::{
     RestorePhase, RestorePlan, RestoreProgress, archive_path_matches, ensure_not_denied,
     ensure_staging_capacity, ensure_target_not_denied, minimal_restore_paths, normalize_paths,
-    revalidate_snapshot, validate_live_selection_with_progress,
+    revalidate_snapshot, validate_archive_path, validate_live_selection_with_progress,
 };
 use crate::backend::Backend;
 use crate::config::{Config, validate_id};
@@ -97,6 +97,75 @@ impl HomeBinding {
     pub fn restored_root(&self, host: &str) -> PathBuf {
         self.path.join("Restored/Boxup").join(host)
     }
+
+    /// Create or adopt `~/Restored/Boxup/HOST` as private directories owned by
+    /// the home owner, without following links.
+    pub fn prepare_restored_root(&self, host: &str) -> Result<PathBuf> {
+        validate_id("host", host)?;
+        private_directory_chain(
+            &self.path,
+            &["Restored", "Boxup", host],
+            (self.uid, self.gid),
+        )
+    }
+}
+
+/// Publish an archived home of another installation into a home on this
+/// system, e.g. `home/olduser/.config/hypr` to `/home/newuser/.config/hypr`.
+/// Entries owned by the archived home owner are handed to the new owner;
+/// any other owner is refused. Only administrator restores may remap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeRemap {
+    /// Archived home: `home/NAME`, `var/home/NAME` or `root`.
+    pub from: String,
+    pub to: HomeBinding,
+}
+
+impl HomeRemap {
+    pub fn validate(&self) -> Result<()> {
+        validate_archive_path(&self.from).context("invalid remapped home")?;
+        let parts: Vec<&str> = self.from.split('/').collect();
+        ensure!(
+            matches!(
+                parts.as_slice(),
+                ["root"] | ["home", _] | ["var", "home", _]
+            ),
+            "only an archived home such as home/NAME can be remapped"
+        );
+        Ok(())
+    }
+
+    /// Live target of an archive path strictly below the remapped home.
+    pub fn target_of(&self, archive_path: &str) -> Result<PathBuf> {
+        validate_archive_path(archive_path)?;
+        let rest = archive_path
+            .strip_prefix(&self.from)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|rest| !rest.is_empty())
+            .with_context(|| {
+                format!(
+                    "{archive_path} is not below the remapped home {}",
+                    self.from
+                )
+            })?;
+        Ok(self.to.path.join(rest))
+    }
+
+    fn archive_of(&self, target: &Path) -> Result<String> {
+        let rest = target
+            .strip_prefix(&self.to.path)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|rest| !rest.is_empty())
+            .with_context(|| {
+                format!(
+                    "{} is not below the remapped home {}",
+                    target.display(),
+                    self.to.path.display()
+                )
+            })?;
+        Ok(format!("{}/{rest}", self.from))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +178,61 @@ pub struct InPlaceRequest {
     pub record_seed: Option<String>,
     pub item: Option<String>,
     pub label: Option<String>,
+    /// Publish below another home than the archived one (administrator only).
+    pub remap: Option<HomeRemap>,
+}
+
+/// Home that receives kept versions: the remap target when remapping.
+fn effective_home(request: &InPlaceRequest) -> Option<&HomeBinding> {
+    request
+        .remap
+        .as_ref()
+        .map(|remap| &remap.to)
+        .or(request.home.as_ref())
+}
+
+/// Live path that an archive path is published to.
+fn target_of(request: &InPlaceRequest, archive_path: &str) -> Result<PathBuf> {
+    match &request.remap {
+        Some(remap) => remap.target_of(archive_path),
+        None => Ok(Path::new("/").join(archive_path)),
+    }
+}
+
+fn validate_remap(request: &InPlaceRequest) -> Result<()> {
+    let Some(remap) = &request.remap else {
+        return Ok(());
+    };
+    ensure!(
+        request.scope == RestoreScope::Admin,
+        "home remapping requires an administrator restore"
+    );
+    remap.validate()?;
+    if let Some(home) = &request.home {
+        ensure!(
+            home == &remap.to,
+            "a remapped restore must publish into the bound home"
+        );
+    }
+    Ok(())
+}
+
+/// Archived owner of the remapped home. Every remapped entry must have it.
+fn remapped_owner(remap: &HomeRemap, live: &RestorePlan) -> Result<(u32, u32)> {
+    let home = live
+        .manifest
+        .get(&remap.from)
+        .filter(|item| item.kind == FileType::Directory)
+        .with_context(|| {
+            format!(
+                "the snapshot does not contain the home directory {}",
+                remap.from
+            )
+        })?;
+    match (home.uid, home.gid) {
+        (Some(uid), Some(gid)) => Ok((uid, gid)),
+        _ => anyhow::bail!("the snapshot records no owner for {}", remap.from),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -163,12 +287,13 @@ pub async fn plan_in_place<B: Backend + ?Sized>(
 }
 
 fn selected_paths(config: &Config, request: &InPlaceRequest) -> Result<Vec<String>> {
+    validate_remap(request)?;
     let paths = minimal_restore_paths(normalize_paths(config, &request.paths)?);
     for path in &paths {
         ensure_not_denied(config, path, false)?;
-        let target = Path::new("/").join(path);
+        let target = target_of(request, path)?;
         ensure_target_not_denied(config, &target)?;
-        if let Some(home) = &request.home {
+        if let Some(home) = effective_home(request) {
             let restored = home.restored_root(&config.host.id);
             ensure!(
                 !target.starts_with(&restored) && !restored.starts_with(&target),
@@ -196,12 +321,31 @@ fn build_plan(
     selected: &[String],
     live: RestorePlan,
 ) -> Result<InPlacePlan> {
-    let roots = publication_roots(selected)?;
+    let roots = publication_roots_mapped(selected, request.remap.as_ref())?;
+    let remapped_owner = request
+        .remap
+        .as_ref()
+        .map(|remap| remapped_owner(remap, &live))
+        .transpose()?;
     let mut entries = Vec::with_capacity(roots.len());
     let mut files = 0_u64;
     let mut bytes = 0_u64;
     for root in &roots {
-        let target = Path::new("/").join(root);
+        let target = target_of(request, root)?;
+        if let Some((uid, gid)) = remapped_owner {
+            for item in live
+                .manifest
+                .values()
+                .filter(|item| archive_path_matches(&item.path, root))
+            {
+                ensure!(
+                    item.uid.is_none_or(|value| value == uid)
+                        && item.gid.is_none_or(|value| value == gid),
+                    "the snapshot contains entries of another owner below {}; they cannot be remapped",
+                    target.display()
+                );
+            }
+        }
         let archived = live
             .manifest
             .get(root)
@@ -291,26 +435,41 @@ fn build_plan(
 
 /// Map each selection to the path that is actually published: the selection
 /// itself when it exists, otherwise its highest missing ancestor.
+#[cfg(test)]
 fn publication_roots(paths: &[String]) -> Result<Vec<String>> {
+    publication_roots_mapped(paths, None)
+}
+
+/// Like [`publication_roots`], for archive paths published below a remapped
+/// home. Returned roots remain archive paths.
+fn publication_roots_mapped(paths: &[String], remap: Option<&HomeRemap>) -> Result<Vec<String>> {
+    let to_target = |path: &str| match remap {
+        Some(remap) => remap.target_of(path),
+        None => Ok(Path::new("/").join(path)),
+    };
+    let to_archive = |target: &Path| match remap {
+        Some(remap) => remap.archive_of(target),
+        None => Ok(target
+            .strip_prefix("/")?
+            .to_str()
+            .context("restore target is not UTF-8")?
+            .to_owned()),
+    };
     let mut roots = Vec::with_capacity(paths.len());
     for path in paths {
-        let mut candidate = Path::new("/").join(path);
+        let target = to_target(path)?;
+        let mut candidate = target.clone();
         let mut root = path.clone();
         loop {
             if exists_no_follow(&candidate)? {
                 break;
             }
-            root = candidate
-                .strip_prefix("/")?
-                .to_str()
-                .context("restore target is not UTF-8")?
-                .to_owned();
+            root = to_archive(&candidate)?;
             candidate = candidate
                 .parent()
                 .context("restore target has no existing ancestor")?
                 .to_path_buf();
         }
-        let target = Path::new("/").join(path);
         let parent = if candidate == target {
             target.parent().context("restore target has no parent")?
         } else {
@@ -322,7 +481,7 @@ fn publication_roots(paths: &[String]) -> Result<Vec<String>> {
             "restore target parent is not a directory: {}",
             parent.display()
         );
-        EntryKind::of(&Path::new("/").join(&root))?;
+        EntryKind::of(&to_target(&root)?)?;
         roots.push(root);
     }
     Ok(minimal_restore_paths(roots))
@@ -433,16 +592,20 @@ where
         kept_bytes: 0,
         entries: publish
             .iter()
-            .map(|entry| RecordEntry {
-                archive_path: entry.archive_path.clone(),
-                target: entry.target.clone(),
-                kept: kept_root.join(&entry.archive_path),
-                staged: staging.join(&entry.archive_path),
-                staged_inode: (0, 0),
-                previous: entry.current,
-                state: EntryState::Pending,
+            .map(|entry| {
+                Ok(RecordEntry {
+                    archive_path: entry.archive_path.clone(),
+                    target: entry.target.clone(),
+                    // Kept versions mirror the live target, which differs from
+                    // the archive path when a home is remapped.
+                    kept: kept_root.join(entry.target.strip_prefix("/")?),
+                    staged: staging.join(&entry.archive_path),
+                    staged_inode: (0, 0),
+                    previous: entry.current,
+                    state: EntryState::Pending,
+                })
             })
-            .collect(),
+            .collect::<Result<_>>()?,
     };
     create_record(&config.backup.state_dir, &record)?;
 
@@ -509,12 +672,14 @@ fn narrow_plan(plan: &RestorePlan, paths: &[String]) -> RestorePlan {
 
 /// Borg creates unselected parents with default metadata. Apply the archived
 /// owner and mode to directories between a publication root and the selection.
+/// A remapped home assigns its new owner instead of the archived one.
 fn apply_parent_metadata(
     staging: &Path,
     root: &str,
     live: &RestorePlan,
     home: Option<&HomeBinding>,
     scope: RestoreScope,
+    remap: Option<&HomeRemap>,
 ) -> Result<()> {
     for selected in live
         .paths
@@ -533,10 +698,12 @@ fn apply_parent_metadata(
                 .and_then(parse_mode)
                 .unwrap_or(0o700);
             let owner = match (
+                remap,
                 archived.and_then(|item| item.uid),
                 archived.and_then(|item| item.gid),
             ) {
-                (Some(uid), Some(gid)) => Some((uid, gid)),
+                (Some(remap), _, _) => Some((remap.to.uid, remap.to.gid)),
+                (None, Some(uid), Some(gid)) => Some((uid, gid)),
                 _ => home.map(|home| (home.uid, home.gid)),
             };
             if let Some((uid, gid)) = owner {
@@ -653,9 +820,15 @@ where
             &record.staging,
             &entry.archive_path,
             live,
-            request.home.as_ref(),
+            effective_home(request),
             request.scope,
+            request.remap.as_ref(),
         )?;
+    }
+    if let Some(remap) = &request.remap {
+        for entry in &record.entries {
+            assign_remapped_tree(&entry.staged, &remap.to)?;
+        }
     }
     if request.scope == RestoreScope::Session {
         let home = request
@@ -732,7 +905,7 @@ fn prepare_kept_root(
 ) -> Result<PathBuf> {
     let leaf = format!("before-{id}");
     validate_id("kept directory", &leaf)?;
-    if let Some(home) = &request.home {
+    if let Some(home) = effective_home(request) {
         let all_in_home = parents
             .iter()
             .all(|parent| parent == &home.path || home.contains(parent));
@@ -757,7 +930,7 @@ fn prepare_kept_root(
 }
 
 fn kept_owner(request: &InPlaceRequest, kept_root: &Path) -> (u32, u32) {
-    match &request.home {
+    match effective_home(request) {
         Some(home) if kept_root.starts_with(&home.path) => (home.uid, home.gid),
         _ => (
             nix::unistd::Uid::effective().as_raw(),
@@ -793,6 +966,42 @@ fn confine_session_tree(root: &Path, home: &HomeBinding) -> Result<()> {
             clear_file_capabilities(&path)?;
             if metadata.mode() & 0o6000 != 0 {
                 fs::set_permissions(&path, fs::Permissions::from_mode(metadata.mode() & 0o1777))?;
+            }
+        } else if metadata.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hand a staged tree of a remapped home to the new home owner without
+/// following links. Archived owners were validated against the old home
+/// owner before extraction; Borg may have mapped them by name, so every entry
+/// is assigned explicitly. Setuid/setgid bits and file capabilities are never
+/// carried over to the new owner.
+fn assign_remapped_tree(root: &Path, home: &HomeBinding) -> Result<()> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.uid() != home.uid || metadata.gid() != home.gid {
+            fchownat(
+                AT_FDCWD,
+                &path,
+                Some(Uid::from_raw(home.uid)),
+                Some(Gid::from_raw(home.gid)),
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            )?;
+        }
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_file() {
+            clear_file_capabilities(&path)?;
+            let mode = fs::symlink_metadata(&path)?.mode();
+            if mode & 0o6000 != 0 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o1777))?;
             }
         } else if metadata.is_dir() {
             for entry in fs::read_dir(&path)? {
