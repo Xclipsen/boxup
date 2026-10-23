@@ -23,19 +23,26 @@ mod fsops;
 pub mod journal;
 pub mod replace;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod verify;
 
 pub use emergency::restore_overwrite_root;
 pub use fsops::{
     create_directory_all_no_follow, ensure_no_symlink_components, open_directory_no_follow,
-    staging_root_for,
+    private_directory_chain, staging_root_for,
 };
 pub use replace::{
-    HomeBinding, InPlaceRequest, RestoreScope, discard_restore, list_restores,
-    recover_interrupted_restores, restore_in_place, swap_restore,
+    HomeBinding, InPlacePlan, InPlaceRequest, PlannedAction, PlannedEntry, RestoreScope,
+    discard_restore, list_restores, plan_in_place, recover_interrupted_restores, restore_in_place,
+    swap_restore,
 };
 use verify::verify_extracted_manifest;
+
+/// A confined copy restore found archived entries of another user at or below
+/// the selection. Only an administrator restore may copy them.
+#[derive(Debug, thiserror::Error)]
+#[error("the selection contains files of another user at {0}; use an administrator restore")]
+pub struct ForeignOwner(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestorePlan {
@@ -73,12 +80,35 @@ pub async fn restore<B: Backend + ?Sized>(
     inputs: &[String],
     target: &Path,
 ) -> Result<RestorePlan> {
+    restore_copy_owned(backend, config, snapshot, inputs, target, None, |_| Ok(())).await
+}
+
+/// [`restore`] with two optional confinements. `required_uid` refuses archived
+/// entries at or below the selection that belong to another user. `prepare`
+/// runs on the verified staged tree, while it is still private to the staging
+/// directory, immediately before publication.
+pub async fn restore_copy_owned<B, F>(
+    backend: &B,
+    config: &Config,
+    snapshot: &str,
+    inputs: &[String],
+    target: &Path,
+    required_uid: Option<u32>,
+    prepare: F,
+) -> Result<RestorePlan>
+where
+    B: Backend + ?Sized,
+    F: FnOnce(&Path) -> Result<()>,
+{
     let paths = normalize_paths(config, inputs)?;
     validate_restore_target(target)?;
     ensure_target_not_denied(config, target)?;
     create_directory_all_no_follow(&config.backup.state_dir, Mode::from_bits_truncate(0o700))?;
     let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Shared)?;
     let plan = validate_live_selection(backend, config, snapshot, &paths).await?;
+    if let Some(uid) = required_uid {
+        ensure_selection_owned_by(&plan, uid)?;
+    }
     validate_new_target(target)?;
     let target_parent = target.parent().context("restore target has no parent")?;
     ensure_no_symlink_components(target_parent)?;
@@ -96,9 +126,25 @@ pub async fn restore<B: Backend + ?Sized>(
         .extract(&plan.snapshot, &paths, staging.path())
         .await?;
     verify_extracted_manifest(staging.path(), &plan, config)?;
+    prepare(staging.path())?;
     revalidate_snapshot(backend, &plan).await?;
     publish_directory(staging.path(), target)?;
     Ok(plan)
+}
+
+/// Ancestors above the selection (such as `home`) legitimately belong to other
+/// users and are not restored as content, so only selected subtrees count.
+fn ensure_selection_owned_by(plan: &RestorePlan, uid: u32) -> Result<()> {
+    for item in plan.manifest.values() {
+        let selected = plan
+            .paths
+            .iter()
+            .any(|path| archive_path_matches(&item.path, path));
+        if selected && item.uid.is_some_and(|owner| owner != uid) {
+            return Err(ForeignOwner(format!("/{}", item.path)).into());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn minimal_restore_paths(mut paths: Vec<String>) -> Vec<String> {

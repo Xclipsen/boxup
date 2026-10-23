@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod borg;
+pub mod broker;
 pub mod config;
 pub mod domain;
 pub mod index;
