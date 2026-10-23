@@ -36,19 +36,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     browse_config: Option<PathBuf>,
     #[command(subcommand)]
-    command: Option<Commands>,
+    command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
     Setup,
-    #[command(hide = true)]
-    Notify {
-        #[arg(long)]
-        watch: bool,
-        #[arg(long, hide = true, value_name = "PATH")]
-        state_file: Option<PathBuf>,
-    },
     Automation {
         #[command(subcommand)]
         command: AutomationCommand,
@@ -61,6 +54,11 @@ enum Commands {
     Status {
         #[arg(long)]
         json: bool,
+    },
+    /// Stable, cache-only machine interface for desktop integrations.
+    Ui {
+        #[command(subcommand)]
+        command: UiCommand,
     },
     Snapshots {
         #[arg(long)]
@@ -122,12 +120,26 @@ enum Commands {
         #[command(subcommand)]
         command: AuditCommand,
     },
-    Tui,
 }
 
 #[derive(Subcommand)]
 enum BackupCommand {
     Run,
+}
+
+#[derive(Subcommand)]
+enum UiCommand {
+    Status,
+    Snapshots,
+    Browse {
+        snapshot: String,
+        #[arg(default_value = "")]
+        parent: String,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -143,6 +155,8 @@ enum AutomationCommand {
 #[derive(Subcommand)]
 enum IndexCommand {
     Refresh,
+    /// Rebuild the local cache with shared paths; no Borg or network access.
+    Compact,
 }
 
 #[derive(Subcommand)]
@@ -209,30 +223,43 @@ struct StatusOutput {
 
 const INDEX_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .init();
-    if let Err(error) = run().await {
-        tracing::error!("{error:#}");
+    let cli = Cli::parse();
+    let ui_request = matches!(&cli.command, Commands::Ui { .. });
+    if let Err(error) = run(cli).await {
+        if ui_request {
+            let response = boxup::ui::failure(
+                "local".into(),
+                boxup::ui::classify_error(&error),
+                boxup::ui::public_error_message(&error),
+            );
+            println!(
+                "{}",
+                serde_json::to_string(&response).expect("serializable UI error")
+            );
+        } else {
+            tracing::error!("{error:#}");
+        }
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
-    let mut cli = Cli::parse();
-    let command = cli.command.take().unwrap_or(Commands::Tui);
+async fn run(mut cli: Cli) -> Result<()> {
+    let command = cli.command;
     let default_config_selected = cli.config == Path::new("~/.config/boxup/config.toml");
     expand_config_path(&mut cli.config)?;
     if matches!(command, Commands::Setup) {
         return boxup::setup::run_wizard().await;
     }
     if cli.browse_config.is_none()
-        && !nix::unistd::Uid::effective().is_root()
         && default_config_selected
         && !cli.config.exists()
         && supports_auto_browse(&command)
@@ -243,9 +270,6 @@ async fn run() -> Result<()> {
         expand_config_path(path)?;
         let browse = BrowseConfig::load(path)?;
         return run_browse(command, browse).await;
-    }
-    if default_config_selected && !cli.config.exists() && matches!(command, Commands::Tui) {
-        return boxup::setup::run_wizard().await;
     }
     if let Commands::Restore(args) = &command {
         if args.overwrite {
@@ -298,9 +322,9 @@ async fn run() -> Result<()> {
             | Commands::Snapshots { .. }
             | Commands::Ls { .. }
             | Commands::Search { .. }
-            | Commands::Tui
     );
-    let index_lock = (checks_index && !matches!(&command, Commands::Status { .. } | Commands::Tui))
+    let status_only = matches!(&command, Commands::Status { .. } | Commands::Ui { .. });
+    let _index_lock = (checks_index && !status_only)
         .then(|| LocalLock::acquire(&config.backup.state_dir, LockMode::Shared))
         .transpose()?;
     let index_usable = if checks_index && Index::exists(&config.index.path) {
@@ -314,13 +338,15 @@ async fn run() -> Result<()> {
     };
     let requires_live_backend = match &command {
         Commands::Status { .. }
+        | Commands::Ui { .. }
         | Commands::Search { .. }
         | Commands::Audit { .. }
         | Commands::Config { .. }
         | Commands::Automation { .. }
-        | Commands::Notify { .. }
-        | Commands::Setup
-        | Commands::Tui => false,
+        | Commands::Setup => false,
+        Commands::Index {
+            command: IndexCommand::Compact,
+        } => false,
         Commands::Restore(args) if args.overwrite => false,
         Commands::Snapshots { live, .. } | Commands::Ls { live, .. } => *live || !index_usable,
         _ => true,
@@ -334,9 +360,6 @@ async fn run() -> Result<()> {
         Commands::Automation { command } => {
             run_automation(&config.host.id, command).await?;
         }
-        Commands::Notify { .. } => {
-            bail!("desktop notifications require an installed browse profile");
-        }
         Commands::Init => {
             privilege_notice("init", &cli.config);
             let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Exclusive)?;
@@ -345,7 +368,7 @@ async fn run() -> Result<()> {
         }
         Commands::Backup { .. } => {
             privilege_notice("backup", &cli.config);
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             let renderer = Mutex::new(ProgressRenderer::new());
             let (cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
             let mut signals = termination_signals()?;
@@ -377,6 +400,16 @@ async fn run() -> Result<()> {
             )?;
             print_status(status, json)?;
         }
+        Commands::Ui { command } => {
+            print_ui_command(
+                command,
+                config.host.id,
+                &config.index.path,
+                &config.backup.state_dir,
+                config.schedule.due_hours,
+                &config.repository.location,
+            )?;
+        }
         Commands::Snapshots { json, live } => {
             let snapshots = if !live && index_usable {
                 match Index::open_read_only(&config.index.path).and_then(|index| index.snapshots())
@@ -407,28 +440,10 @@ async fn run() -> Result<()> {
             json,
             live,
         } => {
-            let items = if !live && index_usable {
-                match Index::open_read_only(&config.index.path)
-                    .and_then(|index| index.list_files(&snapshot, path.as_deref()))
-                {
-                    Ok(items) => items,
-                    Err(error) => {
-                        tracing::warn!(
-                            "cached file listing failed, falling back to live Borg: {error:#}"
-                        );
-                        backend.preflight().await?;
-                        collect_live_files(&backend, &snapshot, path.as_deref()).await?
-                    }
-                }
+            if !live && index_usable {
+                write_cached_files(&config.index.path, &snapshot, path.as_deref(), json)?;
             } else {
-                collect_live_files(&backend, &snapshot, path.as_deref()).await?
-            };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&items)?);
-            } else {
-                for item in items {
-                    println!("{:?}\t{}\t{}", item.kind, item.size, item.path);
-                }
+                write_live_files(&backend, &snapshot, path.as_deref(), json).await?;
             }
         }
         Commands::Search {
@@ -493,22 +508,29 @@ async fn run() -> Result<()> {
         }
         Commands::Prune { dry_run } => {
             privilege_notice("maintenance", &cli.config);
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             JobRunner::new(&config, &backend, &index)
                 .prune(dry_run)
                 .await?;
         }
         Commands::Check { verify_data } => {
             privilege_notice("check", &cli.config);
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             JobRunner::new(&config, &backend, &index)
                 .check(verify_data)
                 .await?;
         }
         Commands::Index {
+            command: IndexCommand::Compact,
+        } => {
+            let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Exclusive)?;
+            let stats = Index::compact_local(config.index.path.clone()).await?;
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+        }
+        Commands::Index {
             command: IndexCommand::Refresh,
         } => {
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             let stats = JobRunner::new(&config, &backend, &index)
                 .refresh_index()
                 .await?;
@@ -586,26 +608,6 @@ async fn run() -> Result<()> {
                 }
             }
         }
-        Commands::Tui => {
-            drop(index_lock);
-            let index = if Index::exists(&config.index.path) {
-                Index::open_read_only(&config.index.path)?
-            } else {
-                Index::open(&config.index.path)?
-            };
-            boxup::tui::run(
-                &index,
-                boxup::tui::TuiContext {
-                    config_path: cli.config,
-                    host: config.host.id.clone(),
-                    repository: config.repository.location,
-                    state_dir: config.backup.state_dir,
-                    due_hours: config.schedule.due_hours,
-                    automatic_backups: Some(backup_timer_enabled(&config.host.id)),
-                    background_indexing: Some(index_timer_enabled(&config.host.id)),
-                },
-            )?;
-        }
     }
     Ok(())
 }
@@ -614,20 +616,17 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
     if let Commands::Automation { command } = &command {
         return run_automation(&browse.host, *command).await;
     }
-    if let Commands::Notify { watch, state_file } = &command {
-        ensure!(*watch, "notification mode requires --watch");
-        return watch_notifications(&browse, state_file.as_deref()).await;
-    }
     if matches!(&command, Commands::Backup { .. }) {
         let snapshot = invoke_root_backup(&browse.system_profile).await?;
         println!("{}", snapshot.name);
         return Ok(());
     }
-    let lock = (!matches!(&command, Commands::Status { .. } | Commands::Tui))
+    let status_only = matches!(&command, Commands::Status { .. } | Commands::Ui { .. });
+    let lock = (!status_only)
         .then(|| LocalLock::acquire(&browse.state_dir, LockMode::Shared))
         .transpose()?;
     let index_exists = Index::exists(&browse.index_path);
-    let index_usable = if index_exists {
+    let index_usable = if index_exists && !matches!(&command, Commands::Ui { .. }) {
         cached_index_is_usable(
             &browse.index_path,
             &browse.repository_location,
@@ -647,6 +646,16 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
                 index_usable,
             )?;
             print_status(status, json)?;
+        }
+        Commands::Ui { command } => {
+            print_ui_command(
+                command,
+                browse.host,
+                &browse.index_path,
+                &browse.state_dir,
+                browse.due_hours,
+                &browse.repository_location,
+            )?;
         }
         Commands::Snapshots { json, live } => {
             if live || !index_usable {
@@ -694,33 +703,7 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
                 )
                 .await?;
             } else {
-                match Index::open_read_only(&browse.index_path)
-                    .and_then(|index| index.list_files(&snapshot, path.as_deref()))
-                {
-                    Ok(items) => {
-                        if json {
-                            println!("{}", serde_json::to_string_pretty(&items)?);
-                        } else {
-                            for item in items {
-                                println!("{:?}\t{}\t{}", item.kind, item.size, item.path);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            "cached file listing failed, falling back to live Borg: {error:#}"
-                        );
-                        invoke_root_operation(
-                            &browse.system_profile,
-                            RootOperation::Ls {
-                                snapshot,
-                                path,
-                                json,
-                            },
-                        )
-                        .await?;
-                    }
-                }
+                write_cached_files(&browse.index_path, &snapshot, path.as_deref(), json)?;
             }
         }
         Commands::Search {
@@ -743,41 +726,32 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
             }
         }
         Commands::Index {
+            command: IndexCommand::Compact,
+        } => {
+            invoke_root_operation(&browse.system_profile, RootOperation::IndexCompact).await?;
+        }
+        Commands::Index {
             command: IndexCommand::Refresh,
         } => {
             drop(lock);
             invoke_root_operation(&browse.system_profile, RootOperation::IndexRefresh).await?;
         }
-        Commands::Tui => {
-            drop(lock);
-            ensure!(index_exists, "browse index is unavailable");
-            boxup::tui::run(
-                &Index::open_read_only(&browse.index_path)?,
-                boxup::tui::TuiContext {
-                    config_path: browse.system_profile,
-                    host: browse.host.clone(),
-                    repository: browse.repository_location,
-                    state_dir: browse.state_dir,
-                    due_hours: browse.due_hours,
-                    automatic_backups: Some(backup_timer_enabled(&browse.host)),
-                    background_indexing: Some(index_timer_enabled(&browse.host)),
-                },
-            )?;
-        }
         Commands::Automation { .. } => unreachable!("automation is handled before index access"),
-        Commands::Notify { .. } => unreachable!("notifications are handled before index access"),
         Commands::Setup => unreachable!("setup is handled before browse profile discovery"),
         _ => bail!(
-            "--browse-config supports only backup, automation, status, snapshots, ls, search, index refresh, and tui"
+            "--browse-config supports only backup, automation, status, snapshots, ls, search, and index refresh"
         ),
     }
     Ok(())
 }
 
-fn cached_index_is_usable(path: &Path, repository_location: &str, max_age: Duration) -> bool {
+fn cached_index_is_usable(path: &Path, repository_location: &str, _max_age: Duration) -> bool {
     match Index::open_read_only(path)
-        .and_then(|index| index.is_usable(repository_location, max_age))
-    {
+        .and_then(|index| index.status())
+        .map(|status| {
+            status.is_browsable()
+                && status.repository_location.as_deref() == Some(repository_location)
+        }) {
         Ok(usable) => usable,
         Err(error) => {
             tracing::warn!(index = %path.display(), "cached index is unavailable: {error:#}");
@@ -794,39 +768,27 @@ fn load_status(
     due_hours: u64,
     index_usable: bool,
 ) -> Result<StatusOutput> {
-    let (
-        index,
-        last_backup_details,
-        latest_backup_attempt,
-        running_jobs,
-        jobs,
-        estimated_backup_seconds,
-    ) = if Index::exists(index_path) {
-        let index = Index::open_read_only(index_path)?;
-        (
-            index.status()?,
-            index.last_success_job("backup")?,
-            index.latest_job("backup")?,
-            index.running_jobs()?,
-            index.recent_jobs(10)?,
-            index.estimated_backup_seconds(5)?,
-        )
+    let summary = if Index::exists(index_path) {
+        Index::open_read_only(index_path)?.summary()?
     } else {
-        (
-            IndexStatus::default(),
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-        )
+        Default::default()
     };
+    let index = summary.status;
+    let last_backup_details = summary.last_backup;
+    let latest_backup_attempt = summary.latest_backup;
+    let mut running_jobs = summary.running_jobs;
+    let jobs = summary.jobs;
+    let estimated_backup_seconds = summary.estimated_backup_seconds;
     let last_backup = last_backup_details.as_ref().and_then(|job| job.finished_at);
     let due_after = chrono::Duration::hours(
         i64::try_from(due_hours).context("schedule due interval is too large")?,
     );
     let next_due = last_backup.map(|last| last + due_after);
     let due = next_due.is_none_or(|next| utc_now() >= next);
+    let operation_active = LocalLock::is_held(state_dir)?;
+    if !operation_active {
+        running_jobs.clear();
+    }
     Ok(StatusOutput {
         host,
         repository,
@@ -836,12 +798,55 @@ fn load_status(
         next_due,
         index,
         index_usable,
-        operation_active: LocalLock::is_held(state_dir)?,
+        operation_active,
         estimated_backup_seconds,
         latest_backup_attempt,
         running_jobs,
         jobs,
     })
+}
+
+fn print_ui_command(
+    command: UiCommand,
+    host: String,
+    index_path: &Path,
+    state_dir: &Path,
+    due_hours: u64,
+    repository_location: &str,
+) -> Result<()> {
+    let data = match command {
+        UiCommand::Status => serde_json::to_value(boxup::ui::load_ui_status(
+            host.clone(),
+            index_path,
+            state_dir,
+            due_hours,
+            repository_location,
+            backup_timer_enabled(&host),
+            index_timer_enabled(&host),
+        )?)?,
+        UiCommand::Snapshots => serde_json::to_value(boxup::ui::cached_snapshots(
+            index_path,
+            repository_location,
+        )?)?,
+        UiCommand::Browse {
+            snapshot,
+            parent,
+            offset,
+            limit,
+        } => serde_json::to_value(boxup::ui::cached_directory(
+            index_path,
+            repository_location,
+            &snapshot,
+            &parent,
+            offset,
+            limit,
+        )?)?,
+    };
+    println!(
+        "{}",
+        serde_json::to_string(&boxup::ui::success("local".into(), data)?)?
+    );
+    Ok(())
 }
 
 fn print_status(status: StatusOutput, json: bool) -> Result<()> {
@@ -926,6 +931,16 @@ fn print_status(status: StatusOutput, json: bool) -> Result<()> {
         println!("Historical estimate: ~{}", human_duration(estimate));
     } else {
         println!("Historical estimate: unavailable (need 3 successful runs)");
+    }
+    println!(
+        "Index storage: {} ({} reusable inside the database)",
+        human_bytes(status.index.database_bytes),
+        human_bytes(status.index.reusable_bytes)
+    );
+    if status.index.schema_version < boxup::index::INDEX_SCHEMA_VERSION
+        && status.index.schema_version > 0
+    {
+        println!("Index storage upgrade available: boxup index compact");
     }
     println!(
         "Index: {}{}",
@@ -1101,17 +1116,69 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-async fn collect_live_files(
+struct ListingOutput {
+    output: std::io::BufWriter<std::io::Stdout>,
+    json: bool,
+    first: bool,
+}
+
+impl ListingOutput {
+    fn new(json: bool) -> Result<Self> {
+        let mut output = std::io::BufWriter::new(std::io::stdout());
+        if json {
+            write!(output, "[")?;
+        }
+        Ok(Self {
+            output,
+            json,
+            first: true,
+        })
+    }
+    fn item(&mut self, item: &boxup::domain::ArchiveItem) -> Result<()> {
+        if self.json {
+            if !self.first {
+                write!(self.output, ",")?;
+            }
+            serde_json::to_writer(&mut self.output, item)?;
+        } else {
+            writeln!(self.output, "{:?}\t{}\t{}", item.kind, item.size, item.path)?;
+        }
+        self.first = false;
+        Ok(())
+    }
+    fn finish(mut self) -> Result<()> {
+        if self.json {
+            writeln!(self.output, "]")?;
+        }
+        self.output.flush()?;
+        Ok(())
+    }
+}
+
+fn write_cached_files(
+    index_path: &Path,
+    snapshot: &str,
+    prefix: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let index = Index::open_read_only(index_path)?;
+    let mut output = ListingOutput::new(json)?;
+    index.visit_files(snapshot, prefix, |item| output.item(&item))?;
+    output.finish()
+}
+
+async fn write_live_files(
     backend: &BorgBackend,
     snapshot: &str,
     path: Option<&str>,
-) -> Result<Vec<boxup::domain::ArchiveItem>> {
+    json: bool,
+) -> Result<()> {
     let mut stream = backend.list_files(snapshot, path).await?;
-    let mut items = Vec::new();
+    let mut output = ListingOutput::new(json)?;
     while let Some(item) = stream.try_next().await? {
-        items.push(item);
+        output.item(&item)?;
     }
-    Ok(items)
+    output.finish()
 }
 
 fn expand_config_path(path: &mut PathBuf) -> Result<()> {
@@ -1130,15 +1197,14 @@ fn supports_auto_browse(command: &Commands) -> bool {
         command,
         Commands::Backup { .. }
             | Commands::Automation { .. }
-            | Commands::Notify { .. }
             | Commands::Status { .. }
+            | Commands::Ui { .. }
             | Commands::Snapshots { .. }
             | Commands::Ls { .. }
             | Commands::Search { .. }
             | Commands::Index {
-                command: IndexCommand::Refresh,
+                command: IndexCommand::Refresh | IndexCommand::Compact,
             }
-            | Commands::Tui
     )
 }
 
@@ -1293,112 +1359,24 @@ fn privilege_notice(operation: &str, config: &Path) {
     }
 }
 
-async fn watch_notifications(browse: &BrowseConfig, state_file: Option<&Path>) -> Result<()> {
-    let state_path = if let Some(path) = state_file {
-        ensure!(
-            path.is_absolute(),
-            "notification state path must be absolute"
-        );
-        path.to_path_buf()
-    } else {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .context("HOME is unavailable for desktop notifications")?;
-        let state_dir = home.join(".local/state/boxup");
-        fs::create_dir_all(&state_dir)?;
-        state_dir.join(format!("{}-notified-job", browse.host))
-    };
-    let mut last_notified = fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|value| value.trim().parse::<i64>().ok());
-    loop {
-        if let Ok(index) = Index::open_read_only(&browse.index_path) {
-            if let Ok(Some(job)) = index.latest_job("backup") {
-                if let Some(previous) = last_notified {
-                    if job.id > previous && job.state != boxup::domain::JobState::Running {
-                        send_desktop_notification(&job).await;
-                        write_notification_state(&state_path, job.id)?;
-                        last_notified = Some(job.id);
-                    }
-                } else {
-                    write_notification_state(&state_path, job.id)?;
-                    last_notified = Some(job.id);
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(15)).await;
-    }
-}
-
-async fn send_desktop_notification(job: &boxup::domain::JobRecord) {
-    let (title, body) = notification_text(job);
-    let result = Command::new("/usr/bin/notify-send")
-        .arg("--app-name=Boxup")
-        .arg(title)
-        .arg(body)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-    if !result.is_ok_and(|status| status.success()) {
-        tracing::warn!("could not deliver Boxup desktop notification");
-    }
-}
-
-fn notification_text(job: &boxup::domain::JobRecord) -> (&'static str, &'static str) {
-    match job.state {
-        boxup::domain::JobState::Succeeded if job.message.is_some() => (
-            "Backup completed",
-            "Your computer is protected. One small note was recorded.",
-        ),
-        boxup::domain::JobState::Succeeded => ("Backup completed", "Your computer is protected."),
-        boxup::domain::JobState::Failed => (
-            "Backup needs attention",
-            "The latest backup did not complete. Open Boxup for details.",
-        ),
-        boxup::domain::JobState::Running => ("Backup running", "Boxup is creating a backup."),
-    }
-}
-
-fn write_notification_state(path: &Path, job: i64) -> Result<()> {
-    fs::write(path, format!("{job}\n"))?;
-    let mut permissions = fs::metadata(path)?.permissions();
-    use std::os::unix::fs::PermissionsExt;
-    permissions.set_mode(0o600);
-    fs::set_permissions(path, permissions)?;
-    Ok(())
-}
-
 async fn run_automation(host: &str, command: AutomationCommand) -> Result<()> {
     match command {
         AutomationCommand::Status { json } => {
             let backup = backup_timer_enabled(host);
             let index = index_timer_enabled(host);
-            let notifications = if nix::unistd::Uid::effective().is_root() {
-                None
-            } else {
-                Some(user_notification_state(host).await?.0)
-            };
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "automatic_backups": backup,
                         "background_indexing": index,
-                        "desktop_notifications": notifications,
                     }))?
                 );
             } else {
                 println!(
-                    "Automatic backups: {}\nBackground indexing: {}\nDesktop notifications: {}",
+                    "Automatic backups: {}\nBackground indexing: {}",
                     if backup { "On" } else { "Off" },
-                    if index { "On" } else { "Off" },
-                    notifications.map_or("Unavailable", |enabled| if enabled {
-                        "On"
-                    } else {
-                        "Off"
-                    })
+                    if index { "On" } else { "Off" }
                 );
             }
             return Ok(());
@@ -1411,26 +1389,14 @@ async fn run_automation(host: &str, command: AutomationCommand) -> Result<()> {
         AutomationCommand::Disable => "disable",
         AutomationCommand::Status { .. } => unreachable!(),
     };
-    ensure!(
-        !nix::unistd::Uid::effective().is_root(),
-        "run this command as the desktop user; it requests administrator authentication when needed"
-    );
-    let previous_notifications = user_notification_state(host).await?;
-    if let Err(error) = set_user_notification_state(
-        host,
-        matches!(command, AutomationCommand::Enable),
-        matches!(command, AutomationCommand::Enable),
-    )
-    .await
-    {
-        restore_user_notification_state(host, previous_notifications)
-            .await
-            .context("failed to restore desktop notifications after automation error")?;
-        return Err(error);
-    }
-    let mut child = Command::new("/usr/bin/pkexec");
-    child.arg("/usr/lib/boxup/setup-automation");
-    let status = match child
+    let mut child = if nix::unistd::Uid::effective().is_root() {
+        Command::new("/usr/lib/boxup/setup-automation")
+    } else {
+        let mut child = Command::new("/usr/bin/pkexec");
+        child.arg("/usr/lib/boxup/setup-automation");
+        child
+    };
+    let status = child
         .arg(host)
         .arg(action)
         .stdin(Stdio::inherit())
@@ -1438,75 +1404,8 @@ async fn run_automation(host: &str, command: AutomationCommand) -> Result<()> {
         .stderr(Stdio::inherit())
         .status()
         .await
-    {
-        Ok(status) => status,
-        Err(error) => {
-            restore_user_notification_state(host, previous_notifications)
-                .await
-                .context("failed to restore desktop notifications after automation error")?;
-            return Err(error).context("failed to change Boxup automation");
-        }
-    };
-    if !status.success() {
-        restore_user_notification_state(host, previous_notifications)
-            .await
-            .context("failed to restore desktop notifications after automation failure")?;
-        bail!("could not change Boxup automation");
-    }
-    Ok(())
-}
-
-async fn user_notification_state(host: &str) -> Result<(bool, bool)> {
-    boxup::config::validate_id("host", host)?;
-    let unit = format!("boxup-notify@{host}.service");
-    let enabled = user_unit_status("is-enabled", &unit).await?;
-    let active = user_unit_status("is-active", &unit).await?;
-    Ok((enabled, active))
-}
-
-async fn user_unit_status(action: &str, unit: &str) -> Result<bool> {
-    let status = Command::new("/usr/bin/systemctl")
-        .args(["--user", action, "--quiet", unit])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .context("failed to inspect Boxup desktop notifications")?;
-    match (action, status.code()) {
-        (_, Some(0)) => Ok(true),
-        ("is-enabled", Some(1)) | ("is-active", Some(3)) => Ok(false),
-        _ => bail!("systemd could not determine desktop notification state"),
-    }
-}
-
-async fn set_user_notification_state(host: &str, enabled: bool, active: bool) -> Result<()> {
-    boxup::config::validate_id("host", host)?;
-    let unit = format!("boxup-notify@{host}.service");
-    run_user_systemctl(if enabled { "enable" } else { "disable" }, &unit).await?;
-    run_user_systemctl(if active { "start" } else { "stop" }, &unit).await?;
-    Ok(())
-}
-
-async fn restore_user_notification_state(host: &str, expected: (bool, bool)) -> Result<()> {
-    set_user_notification_state(host, expected.0, expected.1).await?;
-    ensure!(
-        user_notification_state(host).await? == expected,
-        "desktop notification rollback did not restore its previous state"
-    );
-    Ok(())
-}
-
-async fn run_user_systemctl(action: &str, unit: &str) -> Result<()> {
-    let status = Command::new("/usr/bin/systemctl")
-        .args(["--user", action, unit])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .status()
-        .await
-        .context("failed to manage Boxup desktop notifications")?;
-    ensure!(status.success(), "could not manage desktop notifications");
+        .context("failed to change Boxup automation")?;
+    ensure!(status.success(), "could not change Boxup automation");
     Ok(())
 }
 
@@ -1539,6 +1438,7 @@ enum RootOperation {
         verify_data: bool,
     },
     IndexRefresh,
+    IndexCompact,
     KeyExport,
     Snapshots {
         json: bool,
@@ -1564,6 +1464,9 @@ fn delegated_operation(command: &Commands) -> Option<RootOperation> {
         Commands::Check { verify_data } => Some(RootOperation::Check {
             verify_data: *verify_data,
         }),
+        Commands::Index {
+            command: IndexCommand::Compact,
+        } => Some(RootOperation::IndexCompact),
         Commands::Index {
             command: IndexCommand::Refresh,
         } => Some(RootOperation::IndexRefresh),
@@ -1612,6 +1515,9 @@ async fn invoke_root_operation(config: &Path, operation: RootOperation) -> Resul
         }
         RootOperation::IndexRefresh => {
             command.arg("index-refresh");
+        }
+        RootOperation::IndexCompact => {
+            command.arg("index-compact");
         }
         RootOperation::KeyExport => {
             command.arg("key-export");
@@ -1681,6 +1587,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_supports_discovery_and_fixed_privileged_delegation() {
+        let cli = Cli::try_parse_from(["boxup", "index", "compact"]).unwrap();
+        assert!(supports_auto_browse(&cli.command));
+        assert!(matches!(
+            delegated_operation(&cli.command),
+            Some(RootOperation::IndexCompact)
+        ));
+    }
+
+    #[test]
     fn restore_cli_accepts_literal_option_shaped_paths_after_delimiter() {
         let cli = Cli::try_parse_from([
             "boxup",
@@ -1692,7 +1608,7 @@ mod tests {
             "-literal",
         ])
         .unwrap();
-        let Some(Commands::Restore(args)) = cli.command else {
+        let Commands::Restore(args) = cli.command else {
             panic!("restore command was not parsed");
         };
         assert_eq!(args.paths, ["-literal"]);
@@ -1701,13 +1617,13 @@ mod tests {
     #[test]
     fn backup_run_subcommand_is_optional() {
         let short = Cli::try_parse_from(["boxup", "backup"]).unwrap();
-        let Some(Commands::Backup { command }) = short.command else {
+        let Commands::Backup { command } = short.command else {
             panic!("backup command was not parsed");
         };
         assert!(command.is_none());
 
         let legacy = Cli::try_parse_from(["boxup", "backup", "run"]).unwrap();
-        let Some(Commands::Backup { command }) = legacy.command else {
+        let Commands::Backup { command } = legacy.command else {
             panic!("backup run command was not parsed");
         };
         assert!(matches!(command, Some(BackupCommand::Run)));
@@ -1716,13 +1632,16 @@ mod tests {
     #[test]
     fn index_refresh_supports_automatic_browse_profile_discovery() {
         let cli = Cli::try_parse_from(["boxup", "index", "refresh"]).unwrap();
-        assert!(supports_auto_browse(cli.command.as_ref().unwrap()));
+        assert!(supports_auto_browse(&cli.command));
     }
 
     #[test]
-    fn no_subcommand_opens_the_terminal_app() {
-        let cli = Cli::try_parse_from(["boxup"]).unwrap();
-        assert!(cli.command.is_none());
+    fn no_subcommand_shows_cli_help() {
+        let error = match Cli::try_parse_from(["boxup"]) {
+            Ok(_) => panic!("CLI unexpectedly accepted a missing subcommand"),
+            Err(error) => error,
+        };
+        assert_eq!(error.exit_code(), 2);
     }
 
     #[test]

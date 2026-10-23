@@ -5,7 +5,7 @@ project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_dir"
 
 if command -v pacman >/dev/null 2>&1; then
-  pkexec pacman -S --needed acl base-devel bash-completion borg rust cargo curl fuse3 libnotify openssh polkit python-pyfuse3 rsync sudo
+  pkexec pacman -S --needed acl base-devel bash-completion borg rust cargo curl fuse3 openssh polkit python-pyfuse3 rsync sudo
   sh scripts/check-rust-version.sh
   cargo fetch --locked
   sh scripts/vendor-dependencies.sh
@@ -15,7 +15,7 @@ if command -v pacman >/dev/null 2>&1; then
   [ -n "$package" ]
   pkexec pacman -U "$project_dir/$package"
 elif command -v apt-get >/dev/null 2>&1; then
-  pkexec apt-get install acl bash-completion borgbackup build-essential cargo curl debhelper fuse3 libnotify-bin openssh-client pkexec polkitd python3-pyfuse3 rsync rustc sudo
+  pkexec apt-get install acl bash-completion borgbackup build-essential cargo curl debhelper fuse3 openssh-client pkexec polkitd python3-pyfuse3 rsync rustc sudo
   sh scripts/check-rust-version.sh
   cargo fetch --locked
   sh scripts/vendor-dependencies.sh

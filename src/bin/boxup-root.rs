@@ -46,6 +46,8 @@ enum Operation {
         verify_data: bool,
     },
     IndexRefresh,
+    IndexDue,
+    IndexCompact,
     KeyExport,
     Prepare,
     ValidateConfig,
@@ -81,7 +83,7 @@ enum Operation {
     },
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -105,6 +107,12 @@ async fn run() -> Result<()> {
     let config_path = validate_root_config(&cli.config)?;
     let config = Config::load(&config_path)?;
     config.validate_system_profile(&config_path)?;
+    if matches!(&cli.operation, Operation::IndexCompact) {
+        let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Exclusive)?;
+        let stats = Index::compact_local(config.index.path.clone()).await?;
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+        return Ok(());
+    }
     validate_system_credentials(&config)?;
     if matches!(&cli.operation, Operation::Init) {
         ensure_new_setup_mode(&config)?;
@@ -117,6 +125,7 @@ async fn run() -> Result<()> {
             | Operation::Maintenance { .. }
             | Operation::Check { .. }
             | Operation::IndexRefresh
+            | Operation::IndexDue
     ) {
         ensure_live_validation_completed(&config)?;
     }
@@ -137,7 +146,7 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         Operation::Prepare => {
-            Index::open(&config.index.path)?;
+            Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             return Ok(());
         }
         _ => {}
@@ -156,19 +165,39 @@ async fn run() -> Result<()> {
         None
     };
     let backend = BorgBackend::new(&config);
+    if matches!(&cli.operation, Operation::IndexDue) {
+        let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
+        JobRunner::new(&config, &backend, &index)
+            .refresh_index_if_needed()
+            .await?;
+        return Ok(());
+    }
+    if matches!(&cli.operation, Operation::Due) && Index::exists(&config.index.path) {
+        let index = Index::open_read_only(&config.index.path)?;
+        if index.last_success("backup")?.is_some_and(|last| {
+            boxup::domain::utc_now() - last
+                < chrono::Duration::hours(config.schedule.due_hours as i64)
+        }) {
+            return Ok(());
+        }
+    }
     if let Some((_, cancel)) = &mut cancellation {
         cancellable_preflight(&backend, cancel).await?;
     } else {
         backend.preflight().await?;
     }
     match cli.operation {
+        Operation::IndexDue => unreachable!("handled before preflight"),
+        Operation::IndexCompact => {
+            unreachable!("local compaction is handled before Borg preflight")
+        }
         Operation::Init => {
             let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Exclusive)?;
             backend.init_repository().await?;
             complete_live_validation(&config)?;
         }
         Operation::Backup { progress_json } => {
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             let runner = JobRunner::new(&config, &backend, &index);
             if progress_json {
                 let output = Mutex::new(BufWriter::new(std::io::stdout()));
@@ -200,37 +229,52 @@ async fn run() -> Result<()> {
                         event: BackupProtocolEventKind::Result { snapshot },
                     },
                 )?;
+                // Interactive backups do not run inside a unit with OnSuccess.
+                // Queue the same fixed, coalescing background job without changing timers.
+                let mut command = tokio::process::Command::new("/usr/bin/systemctl");
+                command
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .args(["start", "--no-block"])
+                    .arg(format!("boxup-index-due@{}.service", config.host.id))
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true);
+                if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), command.status()).await,
+                    Ok(Ok(status)) if status.success())
+                {
+                    tracing::warn!(
+                        "backup succeeded but background indexing could not be queued; run boxup index refresh"
+                    );
+                }
             } else {
-                runner.backup().await?;
+                runner.backup_when_idle().await?;
             }
         }
         Operation::Due => {
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             JobRunner::new(&config, &backend, &index)
                 .backup_if_due()
                 .await?;
         }
         Operation::Maintenance { dry_run } => {
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             JobRunner::new(&config, &backend, &index)
                 .prune(dry_run)
                 .await?;
         }
         Operation::Check { verify_data } => {
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             JobRunner::new(&config, &backend, &index)
                 .check(verify_data)
                 .await?;
         }
         Operation::IndexRefresh => {
-            if LocalLock::is_held(&config.backup.state_dir)? {
-                tracing::info!("index refresh skipped because another Boxup operation is active");
-            } else {
-                let index = Index::open(&config.index.path)?;
-                JobRunner::new(&config, &backend, &index)
-                    .refresh_index()
-                    .await?;
-            }
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
+            JobRunner::new(&config, &backend, &index)
+                .refresh_index_when_idle()
+                .await?;
         }
         Operation::KeyExport => {
             let destination = Path::new("/etc/boxup").join(format!("{}.repokey", config.host.id));

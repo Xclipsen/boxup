@@ -6,13 +6,13 @@ pkgdesc='Policy-focused Borg 1.4 backup frontend'
 arch=('x86_64' 'aarch64')
 license=('MIT')
 url='https://github.com/Xclipsen/boxup'
-depends=('acl' 'bash-completion' 'borg>=1.4' 'curl' 'fuse3' 'libnotify' 'openssh' 'polkit' 'python' 'python-pyfuse3' 'rsync' 'sqlite' 'sudo' 'systemd')
+depends=('acl' 'bash-completion' 'borg>=1.4' 'curl' 'fuse3' 'openssh' 'polkit' 'python' 'python-pyfuse3' 'rsync' 'sqlite' 'sudo' 'systemd')
 optdepends=('docker: Docker consistency snapshots')
 makedepends=('rust>=1.85')
 options=('!debug')
 install=boxup.install
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('e6ea0cd9f10df536f2baa6e2cedfda99b8bef47d9fb324fd2357cf0f491066e9')
+sha256sums=('9b352dabd6d73f8683457c8397756ffbf8770074b96a14eaf6371e7a1d04919c')
 
 prepare() {
   cd "$pkgname-$pkgver"
@@ -37,6 +37,7 @@ package() {
   cd "$pkgname-$pkgver"
   install -Dm755 target/release/boxup "$pkgdir/usr/bin/boxup"
   install -Dm755 target/release/boxup-root "$pkgdir/usr/lib/boxup/boxup-root"
+  install -Dm755 target/release/boxup-remote "$pkgdir/usr/lib/boxup/boxup-remote"
   install -Dm755 scripts/setup-profile.sh "$pkgdir/usr/lib/boxup/setup-profile"
   install -Dm755 scripts/setup-backup-sudo.sh "$pkgdir/usr/lib/boxup/setup-backup-sudo"
   install -Dm755 scripts/setup-automation.sh "$pkgdir/usr/lib/boxup/setup-automation"
@@ -51,9 +52,6 @@ package() {
   install -d "$pkgdir/usr/lib/systemd/system"
   install -m644 packaging/systemd/*.service packaging/systemd/*.timer \
     "$pkgdir/usr/lib/systemd/system/"
-  install -Dm644 packaging/systemd/boxup-notify@.service \
-    "$pkgdir/usr/lib/systemd/user/boxup-notify@.service"
-  rm -f "$pkgdir/usr/lib/systemd/system/boxup-notify@.service"
   install -Dm644 examples/desktop.toml "$pkgdir/usr/share/doc/boxup/examples/desktop.toml"
   install -Dm644 examples/ubuntu-docker-vps.toml \
     "$pkgdir/usr/share/doc/boxup/examples/ubuntu-docker-vps.toml"
@@ -61,5 +59,6 @@ package() {
   install -Dm644 AGENTS.md "$pkgdir/usr/share/doc/boxup/AGENTS.md"
   install -Dm644 docs/RESTORE.md "$pkgdir/usr/share/doc/boxup/RESTORE.md"
   install -Dm644 docs/RESTORE.md "$pkgdir/usr/share/doc/boxup/docs/RESTORE.md"
+  install -Dm644 docs/QUICKSHELL.md "$pkgdir/usr/share/doc/boxup/docs/QUICKSHELL.md"
   install -Dm644 SECURITY.md "$pkgdir/usr/share/doc/boxup/SECURITY.md"
 }

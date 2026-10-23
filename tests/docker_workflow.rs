@@ -207,6 +207,19 @@ async fn backup_excludes_only_the_selected_mount_staged_this_run() {
     let unselected = literal_prefix(&temp.path().join("unselected-volume"));
     assert!(request.excludes.contains(&selected));
     assert!(!request.excludes.contains(&unselected));
+    for internal in [
+        "pp:var/lib/boxup-restore",
+        "pp:var/lib/boxup-index",
+        "sh:**/.boxup-restore",
+        "sh:**/.boxup-index-compact-*",
+    ] {
+        assert!(request.excludes.iter().any(|pattern| pattern == internal));
+    }
+    let journal = format!(
+        "pf:{}-journal",
+        config.index.path.strip_prefix("/").unwrap().display()
+    );
+    assert!(request.excludes.contains(&journal));
 }
 
 #[tokio::test]
@@ -711,6 +724,7 @@ printf '%s\n' "$*" >>'{}'
             max_bytes: 1_000_000,
         },
         index: IndexConfig {
+            max_bytes: boxup::config::default_index_max_bytes(),
             path: root.join("index/index.sqlite3"),
         },
         schedule: ScheduleConfig {

@@ -15,7 +15,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::sys::statvfs::statvfs;
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
 const DOCKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -80,12 +80,39 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
     pub async fn backup_result_with_progress_cancellable<F>(
         &self,
         progress: F,
-        mut cancel: tokio::sync::watch::Receiver<bool>,
+        cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<BackupResult>
     where
         F: Fn(BackupProgress) + Send + Sync,
     {
         let _lock = LocalLock::acquire(&self.config.backup.state_dir, LockMode::Exclusive)?;
+        self.backup_locked(progress, cancel).await
+    }
+
+    /// Durable service jobs wait their turn without starting a second writer.
+    pub async fn backup_when_idle(&self) -> Result<BackupResult> {
+        let _lock = self.wait_for_repository().await?;
+        let (_cancel, receiver) = tokio::sync::watch::channel(false);
+        self.backup_locked(|_| {}, receiver).await
+    }
+
+    async fn wait_for_repository(&self) -> Result<LocalLock> {
+        LocalLock::acquire_when_available(
+            &self.config.backup.state_dir,
+            LockMode::Exclusive,
+            std::time::Duration::from_secs(23 * 60 * 60),
+        )
+        .await
+    }
+
+    async fn backup_locked<F>(
+        &self,
+        progress: F,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<BackupResult>
+    where
+        F: Fn(BackupProgress) + Send + Sync,
+    {
         let estimate = self.index.estimated_backup_seconds(5)?;
         let job = self.index.start_job("backup")?;
         let mut reporter = ProgressReporter::new(self.index, job, estimate, &progress);
@@ -128,17 +155,56 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
     }
 
     pub async fn backup_if_due(&self) -> Result<Option<BackupResult>> {
+        let _lock = self.wait_for_repository().await?;
         if let Some(last) = self.index.last_success("backup")? {
             if utc_now() - last < Duration::hours(self.config.schedule.due_hours as i64) {
                 tracing::info!("backup is not due");
                 return Ok(None);
             }
         }
-        self.backup().await.map(Some)
+        let (_cancel, receiver) = tokio::sync::watch::channel(false);
+        self.backup_locked(|_| {}, receiver).await.map(Some)
     }
 
     pub async fn refresh_index(&self) -> Result<RefreshStats> {
         let _lock = LocalLock::acquire(&self.config.backup.state_dir, LockMode::Exclusive)?;
+        self.refresh_index_locked().await
+    }
+
+    /// Cache-only decision for scheduled work, never an authority for repository writes.
+    pub fn background_index_needed(&self) -> Result<bool> {
+        let stamp = match read_success_stamp(self.config) {
+            Ok(stamp) => stamp,
+            Err(_) => return Ok(true),
+        };
+        let status = self.index.status()?;
+        if !status.is_complete()
+            || status.repository_location.as_deref() != Some(&self.config.repository.location)
+        {
+            return Ok(true);
+        }
+        Ok(!self
+            .index
+            .snapshots()?
+            .iter()
+            .any(|snapshot| snapshot.name == stamp.archive && snapshot.id == stamp.archive_id))
+    }
+
+    pub async fn refresh_index_if_needed(&self) -> Result<Option<RefreshStats>> {
+        let _lock = self.wait_for_repository().await?;
+        if !self.background_index_needed()? {
+            return Ok(None);
+        }
+        self.backend.preflight().await?;
+        self.refresh_index_locked().await.map(Some)
+    }
+
+    pub async fn refresh_index_when_idle(&self) -> Result<RefreshStats> {
+        let _lock = self.wait_for_repository().await?;
+        self.refresh_index_locked().await
+    }
+
+    async fn refresh_index_locked(&self) -> Result<RefreshStats> {
         let job = self.index.start_job("index")?;
         let result = bounded_operation(
             "index refresh",
@@ -266,6 +332,13 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         }
         let mut excludes = self.config.backup.excludes.clone();
         add_internal_exclude(&mut excludes, Path::new("/var/lib/boxup-recovery"), true)?;
+        // Historical restore targets can live beside the active host's staging
+        // directory. Never back those copies up again through a /var/lib source.
+        add_internal_exclude(&mut excludes, Path::new("/var/lib/boxup-restore"), true)?;
+        add_internal_exclude(&mut excludes, Path::new("/var/lib/boxup-index"), true)?;
+        // Original-path restores may stage on another filesystem, e.g. /home.
+        excludes.push("sh:**/.boxup-restore".into());
+        excludes.push("sh:**/.boxup-index-compact-*".into());
         for (path, prefix) in [
             (&self.config.backup.cache_dir, true),
             (&self.config.restore.staging_dir, true),
@@ -287,7 +360,7 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         ] {
             add_internal_exclude(&mut excludes, path, prefix)?;
         }
-        for suffix in ["-wal", "-shm"] {
+        for suffix in ["-wal", "-shm", "-journal"] {
             let mut sidecar = self.config.index.path.as_os_str().to_os_string();
             sidecar.push(suffix);
             add_internal_exclude(&mut excludes, Path::new(&sidecar), false)?;
@@ -365,6 +438,9 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
                 completed_at: utc_now(),
             })?,
         )?;
+        if let Err(error) = clean_inventory(&inventory_dir, &snapshot.snapshot.name) {
+            tracing::warn!("local inventory cleanup failed: {error:#}");
+        }
         Ok(snapshot)
     }
 
@@ -385,6 +461,49 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         }
         Ok(())
     }
+}
+
+fn clean_inventory(directory: &Path, current: &str) -> Result<()> {
+    // Each inventory is already archived with its backup. Keep recent local copies,
+    // touch only our host's canonical filenames, and never follow symlinks.
+    let prefix = current
+        .rsplit_once('-')
+        .and_then(|(s, _)| s.rsplit_once('-'))
+        .map(|(host, _)| format!("{host}-"));
+    let Some(prefix) = prefix else { return Ok(()) };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(90 * 86400))
+        .context("invalid inventory cutoff")?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&prefix)
+            || !name.ends_with(".json")
+            || name == format!("{current}.json")
+        {
+            continue;
+        }
+        let stem = name.strip_suffix(".json").expect("suffix checked");
+        let Some((archive, pid)) = stem.rsplit_once('-') else {
+            continue;
+        };
+        let Some((host, stamp)) = archive.rsplit_once('-') else {
+            continue;
+        };
+        if format!("{host}-") != prefix
+            || pid.parse::<u32>().is_err()
+            || chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S%fZ").is_err()
+        {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.is_file() && !metadata.file_type().is_symlink() && metadata.modified()? < cutoff
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn available_backup_sources(config: &Config) -> Result<Vec<PathBuf>> {
@@ -415,7 +534,13 @@ fn available_sources(sources: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 fn user_error_message(kind: &str, error: &anyhow::Error) -> String {
     let message = format!("{error:#}").to_ascii_lowercase();
-    let reason = if message.contains("permission denied") {
+    let reason = if kind == "index"
+        && (message.contains("index size budget")
+            || message.contains("database or disk is full")
+            || message.contains("free space"))
+    {
+        "local index capacity exhausted; compact the index, increase index.max_bytes, or free disk space"
+    } else if message.contains("permission denied") {
         "configured data could not be read"
     } else if message.contains("no such file") || message.contains("not found") {
         "required local data is missing"
@@ -471,7 +596,7 @@ where
                 deduplicated_bytes: 0,
             },
             last_persisted: started
-                .checked_sub(std::time::Duration::from_secs(2))
+                .checked_sub(std::time::Duration::from_secs(15))
                 .unwrap_or(started),
             stats_recorded: false,
         }
@@ -506,7 +631,7 @@ where
         self.current.elapsed_seconds = self.started.elapsed().as_secs();
         self.current.estimated_total_seconds = self.estimate;
         (self.callback)(self.current);
-        if force_persist || self.last_persisted.elapsed() >= std::time::Duration::from_secs(1) {
+        if force_persist || self.last_persisted.elapsed() >= std::time::Duration::from_secs(15) {
             if let Err(error) = self.index.update_job_progress(self.job, &self.current) {
                 tracing::warn!("failed to persist backup progress: {error:#}");
             } else {
@@ -546,6 +671,37 @@ pub struct LocalLock {
 }
 
 impl LocalLock {
+    pub async fn acquire_when_available(
+        state_dir: &Path,
+        mode: LockMode,
+        timeout: std::time::Duration,
+    ) -> Result<Self> {
+        tokio::time::timeout(timeout, async {
+            let mut waiting = false;
+            let mut delay = std::time::Duration::from_millis(250);
+            loop {
+                match Self::acquire(state_dir, mode) {
+                    Ok(lock) => return Ok(lock),
+                    Err(error)
+                        if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
+                            cause.kind() == std::io::ErrorKind::WouldBlock
+                        }) =>
+                    {
+                        if !waiting {
+                            tracing::info!("waiting for the active Boxup operation to finish");
+                            waiting = true;
+                        }
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+        .context("timed out waiting for another Boxup operation")?
+    }
+
     pub fn acquire(state_dir: &Path, mode: LockMode) -> Result<Self> {
         create_private_dir(state_dir)?;
         let path = state_dir.join("boxup.lock");
@@ -1360,11 +1516,19 @@ async fn run_command(
 
     let mut completion = Box::pin(async {
         let read_stdout = async move {
-            let mut output = Vec::new();
-            if let Some(mut stdout) = stdout {
-                stdout.read_to_end(&mut output).await?;
+            if let Some(stdout) = stdout {
+                let (output, truncated) =
+                    crate::pipe::read_capped(stdout, 16 * 1024 * 1024).await?;
+                if truncated {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "subprocess output exceeds safety limit",
+                    ));
+                }
+                Ok(output)
+            } else {
+                Ok(Vec::new())
             }
-            std::io::Result::Ok(output)
         };
         let write_stdin = async move {
             if let (Some(mut stdin), Some(input)) = (stdin, input) {
@@ -1700,6 +1864,111 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn inventory_cleanup_keeps_current_unknown_and_symlink_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = "test-host-20260912T120000000000000Z-42";
+        let old = temp
+            .path()
+            .join("test-host-20260101T120000000000000Z-41.json");
+        let unknown = temp.path().join("test-host-not-an-archive.json");
+        let kept = temp.path().join(format!("{current}.json"));
+        for path in [&old, &unknown, &kept] {
+            fs::write(path, "{}").unwrap();
+            File::open(path)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH),
+                )
+                .unwrap();
+        }
+        let link = temp
+            .path()
+            .join("test-host-20260101T120000000000000Z-40.json");
+        std::os::unix::fs::symlink(&unknown, &link).unwrap();
+        clean_inventory(temp.path(), current).unwrap();
+        assert!(!old.exists());
+        assert!(unknown.exists() && kept.exists());
+        assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn frequent_heartbeats_do_not_persist_until_interval_or_phase_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let job = index.start_job("backup").unwrap();
+        let callback = |_| {};
+        let mut reporter = ProgressReporter::new(&index, job, None, &callback);
+        reporter.report_phase(BackupPhase::Preparing);
+        let initial = index.latest_job("backup").unwrap().unwrap().updated_at;
+        for _ in 0..100 {
+            reporter.heartbeat();
+        }
+        assert_eq!(
+            index.latest_job("backup").unwrap().unwrap().updated_at,
+            initial
+        );
+        reporter.report_phase(BackupPhase::CreatingArchive);
+        assert_eq!(
+            index.latest_job("backup").unwrap().unwrap().phase,
+            Some(BackupPhase::CreatingArchive.as_str().to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_operation_waits_for_exclusive_access_and_releases_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = LocalLock::acquire(temp.path(), LockMode::Exclusive).unwrap();
+        let directory = temp.path().to_owned();
+        let waiting = tokio::spawn(async move {
+            LocalLock::acquire_when_available(
+                &directory,
+                LockMode::Exclusive,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        drop(first);
+        let next = waiting.await.unwrap().unwrap();
+        assert!(LocalLock::acquire(temp.path(), LockMode::Exclusive).is_err());
+        drop(next);
+        assert!(LocalLock::acquire(temp.path(), LockMode::Exclusive).is_ok());
+    }
+
+    #[tokio::test]
+    async fn queued_operation_timeout_does_not_unlock_an_active_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let _first = LocalLock::acquire(temp.path(), LockMode::Exclusive).unwrap();
+        let error = LocalLock::acquire_when_available(
+            temp.path(),
+            LockMode::Exclusive,
+            std::time::Duration::from_millis(25),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("timed out"));
+        assert!(LocalLock::is_held(temp.path()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn queued_operation_does_not_retry_invalid_state_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        fs::write(&path, b"").unwrap();
+        let error = LocalLock::acquire_when_available(
+            &path,
+            LockMode::Exclusive,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(!error.to_string().contains("timed out"));
+    }
 
     #[test]
     fn identifies_only_official_postgres_images() {

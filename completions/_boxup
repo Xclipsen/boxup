@@ -7,6 +7,7 @@ commands=(
   'init:initialize a verified new repository'
   'backup:create a backup archive'
   'status:show local backup and index status'
+  'ui:stable cache-only JSON interface'
   'snapshots:list snapshots'
   'ls:list archive contents'
   'search:search the local index'
@@ -20,7 +21,6 @@ commands=(
   'config:validate or describe configuration'
   'key:manage repository key export'
   'audit:audit configured workloads'
-  'tui:open the terminal dashboard'
   'help:show command help'
 )
 
@@ -55,13 +55,14 @@ case $state in
         backup) _values 'backup command' run --help; return ;;
         automation) _values 'automation command' enable disable status --json --help; return ;;
         status) _values 'option' --json --help; return ;;
+        ui) _values 'ui command' status snapshots browse --offset --limit --help; return ;;
         snapshots|ls) _values 'option' --json --live --help; return ;;
         search) _values 'option' --all-snapshots --json --help; return ;;
         restore) _values 'option' --to --overwrite --sudo --help; return ;;
         diff) _values 'option' --json --help; return ;;
         prune) _values 'option' --dry-run --help; return ;;
         check) _values 'option' --verify-data --help; return ;;
-        index) _values 'index command' refresh --help; return ;;
+        index) _values 'index command' refresh compact --help; return ;;
         config) _values 'config command' validate browse-descriptor --help; return ;;
         key) _values 'key command' export --help; return ;;
         audit) _values 'audit command' docker --help; return ;;

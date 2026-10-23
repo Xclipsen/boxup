@@ -3,7 +3,7 @@
 Boxup is a safe Linux frontend for Borg 1.4 backups. It provides:
 
 - encrypted, compressed Borg backups;
-- a searchable local file index and terminal browser;
+- a searchable local file index with stable JSON commands;
 - staged restores that do not overwrite existing files by default;
 - systemd timers for desktops and servers;
 - optional Docker, PostgreSQL, and systemd-service quiescing;
@@ -26,26 +26,16 @@ moving an existing profile.
 
 ## Everyday Use
 
-Run `boxup` without arguments. It opens the English terminal application with a
-small numbered menu:
+Boxup is CLI-only. Run an explicit command such as `boxup status`, `boxup backup`,
+or `boxup snapshots --live`; `boxup` without a subcommand prints CLI help. The
+guided `boxup setup` wizard remains available for reconnecting an existing
+repository from its exact recovered profile. It asks only for profile and
+credential file paths, never secret contents, and never initializes a repository.
 
-```text
-1 Back up now   2 Restore files   3 Browse backups
-4 Settings/details   5 Toggle automation   Q Quit
-```
-
-The normal dashboard uses plain states such as `Protected`, `Backing up`,
-`Needs attention`, `Backup failed`, and `Automatic backups off`. Repository,
-index, and Borg details stay behind the settings/details view. While a foreground
-or scheduled backup is active, the dashboard shows its current phase, elapsed
-time, processed files and bytes, newly stored data, and last progress update.
-
-When no profile is installed, `boxup` starts a guided wizard for reconnecting an
-existing repository from its exact recovered profile. It asks only for profile
-and credential file paths, never secret contents. The wizard preserves the old
-host ID, repository, sources, exclusions, and schedule; it never initializes a
-repository and leaves automation off until live read-only validation, a safe-copy
-restore, and a deliberate backup have succeeded.
+Desktop integrations use `boxup ui status|snapshots|browse`, a versioned,
+cache-only JSON interface. The optional `xclipsen.boxup` Omarchy plugin is only a
+Quickshell wrapper around this interface. It never reads Borg credentials or
+implements backup and restore logic in QML.
 
 ## Install
 
@@ -68,6 +58,14 @@ Manual build:
 cargo build --locked --release
 cargo test --locked
 ```
+
+Source-archive checks, packaging checks, and Debian package builds keep their
+temporary source trees and build artifacts under
+`${XDG_CACHE_HOME:-$HOME/.cache}/boxup/build-tmp` and remove them when the script
+exits. This avoids consuming RAM on systems where `/tmp` is a tmpfs. Set
+`BOXUP_BUILD_TMPDIR` to use another disk-backed directory; these large work trees
+do not use `TMPDIR`. Arch builds use `packaging/arch/src` in the checkout, so keep
+the checkout and any isolated package-review copies on disk as well.
 
 ## What You Need
 
@@ -140,8 +138,8 @@ created before this feature need one explicit administrative migration:
 sudo /usr/lib/boxup/setup-backup-sudo HOST BROWSE_USER
 ```
 
-That migration can require authentication once. Afterwards, `boxup backup` and
-the TUI `B` action use `sudo -n` and never display a password prompt.
+That migration can require authentication once. Afterwards, `boxup backup` uses
+`sudo -n` and never displays a password prompt.
 
 ## New Repository
 
@@ -201,6 +199,39 @@ can also run `boxup index refresh` explicitly. When a single installed browse
 descriptor is discovered, it automatically delegates to its matching system
 profile.
 
+New browsing indexes store each path and its full-text search data once, shared
+by all archive versions. Per-archive file metadata remains separate, so browsing
+and searching older backups still works. Existing indexes stay usable in their
+original format; ordinary backups and status calls do not rewrite them.
+
+To convert an existing index and reclaim unused database pages, run:
+
+```sh
+boxup index compact
+```
+
+This is an offline, local operation: it does not contact Borg or change any
+backup archive or retention policy. It takes the profile's exclusive lock,
+creates a replacement beside the existing database, copies all indexed archives,
+file metadata and job history, and preserves ownership, mode and browse ACLs.
+Only a completed, synced replacement is published. Errors before publication or Ctrl-C retain the
+original and remove the temporary replacement. A power failure or SIGKILL can
+leave a `.boxup-index-compact-*` temporary file; inspect such a file only after
+confirming no compaction is running. The operation needs additional free space
+for the replacement and reports database file sizes, not physical Btrfs savings.
+For system profiles it uses the fixed privileged helper and may authenticate.
+
+Restore work areas under `/var/lib/boxup-restore`, including old sibling target
+directories, and filesystem-local `.boxup-restore` directories are automatically
+excluded from new backups. Existing restored copies and historical archives are
+not deleted. Restores check staging capacity against the validated live manifest
+before extracting; this is a free-space check, not a storage reservation.
+
+On Btrfs, local caches inside the root subvolume are also retained by system
+snapshots. Consider a separate subvolume for the index when provisioning a host;
+Boxup does not automatically modify mounts, move an existing index, or delete
+system snapshots. Moving a cache later does not remove it from older snapshots.
+
 Do not retire an older backup system until a complete Boxup backup, repository
 check, and representative restore have all succeeded.
 
@@ -217,15 +248,13 @@ pkexec /usr/bin/boxup --config /etc/boxup/desktop.toml restore \
 Inspect the restored files before copying selected data into the live system.
 Avoid restoring an entire old `.config` over a fresh desktop installation.
 
-The terminal browser asks whether to restore a safe copy or replace the original
-path. Safe copy is the default and publishes into a new root-owned directory
-under `/var/lib/boxup-recovery/HOST`. Original replacement remains an advanced
-choice: select entries with Space, press `R`, choose replacement, review the
-displayed `/...` targets, and type `RESTORE`. For example, the
-archive path `home/alice/.config/hypr` exactly replaces
-`/home/alice/.config/hypr`; files present only in the current directory are
-removed. The TUI displays live validation, Borg extraction, verification, and
-publication progress.
+The optional Quickshell integration browses only the untrusted local cache, then
+performs live validation before every restore. Its default user-copy flow
+publishes a unique result below `~/Restored/Boxup/HOST` and normalizes ownership
+and permissions for the configured restore user, including access to the parent
+restore directories. Advanced replacement is
+limited to one existing regular file, retains the previous file below
+`~/Restored/Boxup/HOST/before-replace-*`, and requires typing `replace`.
 
 Original-path restore is available only with a system profile under
 `/etc/boxup` and the fixed privileged helper. Staging and every selected target
@@ -239,8 +268,8 @@ rehearsals, and emergency restore behavior.
 
 ## Enable Scheduling
 
-After a successful first backup and restore rehearsal, enable daily backups,
-six-hour background indexing, and per-backup desktop notifications together:
+After a successful first backup and restore rehearsal, enable daily backups and
+six-hour background indexing together:
 
 ```sh
 boxup automation enable
@@ -249,8 +278,8 @@ boxup automation status
 
 Use `boxup automation disable` to stop unattended repository writes and
 background index reads.
-The desktop notification watcher starts with the user's next login. Desktop
-profiles use a due-based timer, suitable for machines that are not always online;
+Desktop notifications belong to an optional desktop integration rather than the
+Boxup core package. Desktop profiles use a due-based timer, suitable for machines that are not always online;
 with the friendly default, one backup becomes due every 24 hours and is started
 after the computer is next available. Server profiles use a calendar timer.
 
@@ -273,19 +302,29 @@ sudo systemctl enable --now boxup-index@HOST.timer
 
 Enable only the backup timer matching the profile schedule. Maintenance requires
 a configured key with delete access and therefore weakens append-only protection.
-The index timer starts after boot and refreshes every six hours with a randomized
-delay. Packages install all timers disabled. `boxup automation enable` selects
+Successful backup services and interactive system-profile backups queue a separate
+low-priority index job. The index
+timer checks after boot and every six hours with a randomized delay as a retry
+mechanism. Automatic index jobs use local completion state and the last backup
+archive ID to skip unchanged work without starting Borg or contacting the repository.
+Explicit `boxup index refresh` and panel refresh requests always perform live refreshes. Packages install all timers disabled. `boxup automation enable` selects
 exactly the backup timer matching the profile and enables the index timer; it
 never enables maintenance or repository checks.
+
+Backup and index service jobs wait for an active Boxup operation to finish.
+A queued index refresh is no longer discarded when a backup is running, and
+due-based backups recheck the schedule after acquiring exclusive access. The
+wait is bounded to 23 hours; service deadlines include time for waiting and work.
+Manual foreground backups still report a busy repository immediately.
 
 ## Common Commands
 
 ```text
-boxup
 boxup setup
 boxup automation enable|disable|status
 boxup backup
 boxup status [--json]
+boxup ui status|snapshots|browse
 boxup snapshots [--json] [--live]
 boxup ls SNAPSHOT [PATH] [--json] [--live]
 boxup search QUERY [--all-snapshots]
@@ -296,7 +335,6 @@ boxup diff SNAPSHOT_A SNAPSHOT_B [PATH]
 boxup check [--verify-data]
 boxup prune [--dry-run]
 boxup index refresh
-boxup tui
 ```
 
 `boxup status` reports the last fully successful Boxup workflow, its archive,
@@ -310,25 +348,62 @@ after package installation, then commands and nested commands such as
 `boxup index refresh`, `boxup config validate`, and `boxup key export` complete
 with Tab. Bash completion is installed as a runtime dependency.
 
-The SQLite index is an untrusted browsing cache. The optional index timer keeps it
-synchronized independently from backups. An index refresh performs read-only
+The SQLite index is an untrusted browsing cache. Index jobs run independently
+from backup completion; an index failure does not turn a successful backup into
+a failed one. An index refresh performs read-only
 repository access aside from writes to local cache and index state. Restore,
 retention, initialization, and repository checks use live Borg data rather than
-trusting SQLite.
+trusting SQLite. If a refresh is interrupted, the next run keeps archives that
+were indexed completely and retries only the archive that was in progress and
+any remaining archives.
 
-The terminal app opens on a simple local-status dashboard. Numbered actions start
-a backup, open the restore flow, browse snapshots, reveal technical details, or
-toggle automation. The dashboard remains available when the index is stale or
-incomplete, while browsing stays denied. A known Borg warning that files changed
-while being read and configured folders that are currently absent are recorded
-as a successful backup with notes; unknown, permission, skipped-file, and
-repository warnings remain failures. Failed
-foreground backups display a bounded sanitized message in a wrapped dialog.
-The browser supports Yazi-style navigation: `j`/`k` move down/up, `l` opens a
-directory or enters the file pane, and `h` goes to the parent directory or back
-to the snapshot pane. Arrow keys, Enter, Backspace, Home, and End remain
-available. `/` filters only the directly visible entries in the currently open
-directory; it does not search the complete snapshot.
+New indices share both paths and identical file metadata between snapshots,
+while retaining every indexed archive version. Existing v3/v4 indices remain
+readable and writable; `boxup index compact` explicitly upgrades and shrinks the
+local cache without contacting Borg. The command requires temporary disk space
+beside the original database and preserves the original on failure.
+
+`index.max_bytes` defaults to 2147483648 (2 GiB) and bounds file-index imports.
+A full index aborts the partial archive import, retains completed archives and
+reports an index error; increase the budget or compact the cache before retrying.
+Existing larger indices are not automatically deleted or rewritten. SQLite journals,
+compaction work files, and small job/status bookkeeping need additional space;
+the import also checks for a 256 MiB free-space reserve between batches.
+`boxup status` reports database size and reusable pages, also available as
+`index.database_bytes` and `index.reusable_bytes` in JSON. Reusable pages stay in
+the file until compaction and can be used by later imports.
+
+Complete matching cached snapshots remain browsable after 24 hours. Their
+`refreshed_at` timestamp describes the cached historical state, not proof of the
+current remote archive set. Use `snapshots --live` or explicit index refresh to
+see remote changes. Restore always revalidates the live archive and manifest.
+
+During backups, persistent progress is updated every 15 seconds and immediately
+on phase changes and completion. CLI `ls` streams output; consumers must check
+its exit status because an interrupted JSON stream is incomplete. Local inventory
+copies older than 90 days are removed after successful backups; their archived
+copies remain available. Index refresh trims old completed job history while
+keeping the newest 1000 records, one year of history, running jobs, and each job
+kind's last success. No Borg archives or credentials are removed by this housekeeping.
+
+The UI protocol reports normalized health states, bounded direct-child listings,
+pagination metadata, job progress and automation state without contacting the
+repository. `boxup-remote` exposes the same protocol through an SSH forced
+command. It redacts the repository URI, accepts bounded JSON on stdin, starts
+durable backups through the fixed systemd unit and keeps every live restore
+behind Boxup's normal validation and protected-path rules.
+
+Status reads use one SQLite read transaction. A temporarily locked index returns
+a structured `cache_busy` response; the panel retains its last known status and
+retries while open. It does not label a local cache lock as an offline host or
+display terminal escape sequences. Closing the panel leaves scheduled and
+queued backup/index services running; status details appear only when opened.
+
+`backup.sources = ["/"]` is supported only with `one_file_system = true`. This
+captures one filesystem, not a disk image: every important partition, mount or
+Btrfs subvolume must still be an explicit source. Runtime filesystems, Boxup
+state/staging and recursive recovery paths remain excluded. See
+[Remote And Quickshell](docs/QUICKSHELL.md) for multi-host setup.
 
 ## Docker Hosts
 

@@ -49,6 +49,15 @@ configured staging root, which must share a filesystem with the destination;
 publication then uses Linux `renameat2(RENAME_NOREPLACE)`. Boxup does not follow
 extracted symlinks while inspecting or publishing.
 
+Before extraction, Boxup compares the validated manifest's uncompressed file
+sizes with available space on the staging filesystem, retaining a 64 MiB reserve.
+Concurrent writes, filesystem metadata and quotas can still cause an extraction
+to run out of space. Temporary staging is removed on normal errors; an abrupt
+process or machine failure can leave staging behind. Completed restore targets
+are user data and are not automatically deleted. The reserved system restore
+work area and filesystem-local `.boxup-restore` directories are excluded from
+subsequent backups, including historical sibling restore targets.
+
 The configured Docker staging path is protected as a restore destination but is
 not denied as an archive selection. This permits restoring staged volume data to
 a different safe recovery destination.
@@ -57,29 +66,39 @@ The generated `STATE/inventory/ARCHIVE.json` follows the same rule: it may be
 selected from an archive and restored to a safe external destination, while the
 live Boxup state directory remains protected as a restore destination.
 
-The terminal app makes this safe-copy flow the default. Its fixed root helper
+The legacy fixed safe-copy helper
 publishes only to a newly generated direct child of
 `/var/lib/boxup-recovery/HOST`, such as `restore-20260728T201500Z`. The helper
 derives `HOST` from the validated system profile, creates only root-owned
 mode-0700 non-symlink parents, and refuses arbitrary or existing destinations.
 Use the displayed path to inspect the result before copying selected files back.
 
-## Interactive Original-Path Restore
+## Original-Path Restore
 
-The TUI provides an explicit exact-replacement workflow for selected paths from
-a `/etc/boxup/*.toml` system profile:
+The fixed helper provides an explicit exact-replacement workflow for selected
+paths from a `/etc/boxup/*.toml` system profile. A compatible desktop integration
+must keep the same live validation and confirmation boundary:
 
-1. Select a snapshot and one or more files or directories with Space.
-2. Press `R`, choose `Replace original files`, and review every absolute target.
-3. Type exactly `RESTORE` and press Enter.
-4. Keep the machine powered on while validation, extraction, verification, and
+1. Select and review the exact archived path and absolute target.
+2. Confirm the requested replacement explicitly.
+3. Keep the machine powered on while validation, extraction, verification, and
    publication progress is displayed.
+
+Existing regular files and directories are valid replacement targets. The
+containing directory is checked separately from the selected target. Symlink
+targets and symlinked parents remain refused.
 
 Archive paths are mapped literally below `/`. Thus
 `home/alice/.config/hypr` maps to `/home/alice/.config/hypr`; Boxup does not
-infer `~` from the user running the TUI. The selected path is replaced exactly,
-not merged. Files existing only in the current destination disappear. No
-rollback copy is retained.
+infer `~` from the caller. The selected path is replaced exactly, not merged.
+Files existing only in the current destination disappear. The low-level fixed
+helper retains no rollback by itself. The Quickshell broker accepts only one
+existing regular file and first retains a metadata-preserving rollback copy
+below the configured `~/Restored/Boxup/HOST/before-replace-*` directory. In this
+desktop flow, replacement files below the configured restore home are assigned
+to its owner with owner read/write access; files outside that home retain their
+archived metadata. Use the CLI recovery flow when exact archived user metadata
+is required.
 
 If a selected path has missing destination parents, Boxup publishes the highest
 missing parent from the verified staged tree. Selecting children below a missing
@@ -180,4 +199,21 @@ time and repository bandwidth.
 
 The index is only usable after a transactional refresh records repository ID,
 location, completion, and time. `snapshots` and `ls` fall back to live Borg when
-it is incomplete, mismatched, or stale; use `--live` to force live reads.
+it is incomplete or mismatched; a complete older cache remains a browsable
+historical view. Use `--live` to force current repository validation. An
+interrupted refresh retains each completely imported archive as a restart point;
+the next refresh discards only a partial archive and continues with that archive
+and the remaining work.
+
+New local indexes share path strings, search data, and identical file metadata
+between archive versions. All indexed historical versions remain searchable.
+For an older index, `boxup index compact` converts the local cache without
+contacting the repository or deleting any backup. All currently indexed archive
+versions, file metadata, completion state and job history are retained. This
+explicit operation needs temporary space beside the index; regular writable
+opens retain the supported older format instead of triggering a large automatic
+migration. Compaction does not advance the refresh timestamp or make an incomplete cache
+complete. An older complete cache remains a historical view; current repository
+validation still requires live access. The default 2 GiB import budget can be
+changed with `index.max_bytes`; journals and the replacement database require
+additional temporary space. `boxup status` shows database size and reusable pages.

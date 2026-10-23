@@ -16,7 +16,7 @@ _boxup_completion() {
     for ((index=1; index<COMP_CWORD; index++)); do
         word=${COMP_WORDS[index]}
         case "$word" in
-            setup|automation|init|backup|status|snapshots|ls|search|restore|mount|umount|diff|prune|check|index|config|key|audit|tui|help)
+            setup|automation|init|backup|status|ui|snapshots|ls|search|restore|mount|umount|diff|prune|check|index|config|key|audit|help)
                 command=$word
                 continue
                 ;;
@@ -28,7 +28,7 @@ _boxup_completion() {
 
     case "$command" in
         '')
-            COMPREPLY=( $(compgen -W '--config --browse-config --help --version setup automation init backup status snapshots ls search restore mount umount diff prune check index config key audit tui help' -- "$cur") )
+            COMPREPLY=( $(compgen -W '--config --browse-config --help --version setup automation init backup status ui snapshots ls search restore mount umount diff prune check index config key audit help' -- "$cur") )
             ;;
         automation)
             COMPREPLY=( $(compgen -W 'enable disable status --json --help' -- "$cur") )
@@ -38,6 +38,9 @@ _boxup_completion() {
             ;;
         status)
             COMPREPLY=( $(compgen -W '--json --help' -- "$cur") )
+            ;;
+        ui)
+            COMPREPLY=( $(compgen -W 'status snapshots browse --offset --limit --help' -- "$cur") )
             ;;
         snapshots)
             COMPREPLY=( $(compgen -W '--json --live --help' -- "$cur") )
@@ -61,7 +64,7 @@ _boxup_completion() {
             COMPREPLY=( $(compgen -W '--verify-data --help' -- "$cur") )
             ;;
         index)
-            COMPREPLY=( $(compgen -W 'refresh --help' -- "$cur") )
+            COMPREPLY=( $(compgen -W 'refresh compact --help' -- "$cur") )
             ;;
         config)
             if [[ $nested == validate || $nested == browse-descriptor ]]; then

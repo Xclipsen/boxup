@@ -2,9 +2,13 @@
 set -eu
 
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-work_dir=$(mktemp -d "${TMPDIR:-/tmp}/boxup-archive.XXXXXX")
-secret_dir=$(mktemp -d "$project_dir/source-archive-private.XXXXXX")
+build_tmp_root=${BOXUP_BUILD_TMPDIR:-${XDG_CACHE_HOME:-"$HOME/.cache"}/boxup/build-tmp}
+mkdir -p "$build_tmp_root"
+build_tmp_root=$(CDPATH='' cd -- "$build_tmp_root" && pwd)
+work_dir=$(mktemp -d "$build_tmp_root/boxup-archive.XXXXXX")
+secret_dir=
 trap 'rm -rf "$work_dir" "$secret_dir"' EXIT HUP INT TERM
+secret_dir=$(mktemp -d "$project_dir/source-archive-private.XXXXXX")
 first_dir="$work_dir/first"
 second_dir="$work_dir/second"
 extract_dir="$work_dir/extracted"

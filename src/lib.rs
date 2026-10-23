@@ -8,8 +8,10 @@ pub mod index;
 pub mod jobs;
 pub mod restore;
 pub mod setup;
-pub mod tui;
+pub mod ui;
 
 pub use backend::{Backend, DiffStream, FileStream};
 pub use borg::BorgBackend;
 pub use config::Config;
+
+mod pipe;

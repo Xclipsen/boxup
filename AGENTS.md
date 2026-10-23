@@ -1,5 +1,10 @@
 # Repository Safety Rules
 
+- Keep build trees and isolated package-review copies on disk, not a tmpfs such
+  as `/tmp`. Packaging and source-archive verification scripts default to
+  `${XDG_CACHE_HOME:-$HOME/.cache}/boxup/build-tmp`; use `BOXUP_BUILD_TMPDIR` to
+  override that directory. Remove only temporary trees created by your own run,
+  and preserve uncommitted review changes before cleaning up older worktrees.
 - Read `README.md`, `docs/RESTORE.md`, and the relevant implementation before
   changing behavior. Keep documentation aligned with user-visible changes.
 - Never run Borg against a non-temporary repository while developing or testing.

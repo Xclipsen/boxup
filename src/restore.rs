@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
@@ -181,6 +181,7 @@ pub async fn restore<B: Backend + ?Sized>(
         "restore staging and target must be on the same filesystem for atomic publication"
     );
 
+    ensure_staging_capacity(&config.restore.staging_dir, plan.bytes)?;
     let staging = Builder::new()
         .prefix("restore-")
         .tempdir_in(&config.restore.staging_dir)?;
@@ -233,6 +234,7 @@ pub async fn restore_overwrite_root<B: Backend + ?Sized>(
             == File::open("/")?.metadata()?.dev(),
         "overwrite staging must be on the root filesystem"
     );
+    ensure_staging_capacity(&config.restore.staging_dir, plan.bytes)?;
     let staging = Builder::new()
         .prefix("overwrite-")
         .tempdir_in(&config.restore.staging_dir)?;
@@ -289,6 +291,7 @@ where
     let publication_paths = original_publication_paths(&paths)?;
     let staging_root = original_restore_staging(config, &publication_paths)?;
 
+    ensure_staging_capacity(&staging_root, plan.bytes)?;
     let staging = Builder::new()
         .prefix("original-")
         .tempdir_in(&staging_root)?;
@@ -396,14 +399,43 @@ fn original_publication_paths(paths: &[String]) -> Result<Vec<String>> {
             }
         }
         ensure_no_symlink_components(&candidate)?;
+        let target = Path::new("/").join(path);
+        let parent = if candidate == target {
+            ensure!(
+                candidate.is_file() || candidate.is_dir(),
+                "original restore target must be a regular file or directory"
+            );
+            candidate
+                .parent()
+                .context("original restore target has no parent")?
+        } else {
+            candidate.as_path()
+        };
         ensure!(
-            candidate.is_dir(),
+            parent.is_dir(),
             "original restore target parent is not a directory: {}",
-            candidate.display()
+            parent.display()
         );
         publication.push(root);
     }
     Ok(minimal_restore_paths(publication))
+}
+
+// Use the validated live manifest and the actual staging filesystem. This is a
+// preflight estimate, not a reservation; concurrent writers can still exhaust space.
+fn ensure_staging_capacity(staging: &Path, bytes: u64) -> Result<()> {
+    let stats = nix::sys::statvfs::statvfs(staging)?;
+    let available = stats
+        .blocks_available()
+        .saturating_mul(stats.fragment_size());
+    let required = bytes
+        .checked_add(64 * 1024 * 1024)
+        .context("restore size exceeds available storage")?;
+    ensure!(
+        available >= required,
+        "insufficient restore staging space: need {required} bytes including reserve, available {available}"
+    );
+    Ok(())
 }
 
 fn original_restore_staging(config: &Config, paths: &[String]) -> Result<PathBuf> {
@@ -780,7 +812,7 @@ fn validate_new_target(target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_no_symlink_components(path: &Path) -> Result<()> {
+pub fn ensure_no_symlink_components(path: &Path) -> Result<()> {
     validate_absolute(path)?;
     let mut current = PathBuf::from("/");
     for component in path.components() {
@@ -801,7 +833,7 @@ fn ensure_no_symlink_components(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_directory_all_no_follow(path: &Path, mode: Mode) -> Result<()> {
+pub fn create_directory_all_no_follow(path: &Path, mode: Mode) -> Result<()> {
     validate_absolute(path)?;
     let mut directory = File::open("/")?;
     for component in path.components() {
@@ -841,7 +873,7 @@ fn verify_extracted_manifest(root: &Path, plan: &RestorePlan, config: &Config) -
     let mut pending = vec![root.to_path_buf()];
     let mut files = 0_u64;
     let mut bytes = 0_u64;
-    let mut observed = BTreeMap::new();
+    let mut observed = HashSet::new();
     while let Some(directory) = pending.pop() {
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
@@ -887,12 +919,29 @@ fn verify_extracted_manifest(root: &Path, plan: &RestorePlan, config: &Config) -
             } else {
                 None
             };
+            let (key, expected) = plan.manifest.get_key_value(&relative).with_context(|| {
+                format!("extracted tree contains an unexpected path: {relative}")
+            })?;
             ensure!(
-                observed
-                    .insert(relative, (actual_kind, metadata.len(), link_target))
-                    .is_none(),
+                observed.insert(key.as_str()),
                 "extracted tree contains a duplicate path"
             );
+            ensure!(
+                actual_kind == expected.kind,
+                "extracted type differs for {relative}"
+            );
+            if actual_kind == FileType::File {
+                ensure!(
+                    metadata.len() == expected.size,
+                    "extracted size differs for {relative}"
+                );
+            }
+            if actual_kind == FileType::Symlink {
+                ensure!(
+                    link_target.as_deref() == expected.link_target.as_deref(),
+                    "extracted symlink target differs for {relative}"
+                );
+            }
             if kind.is_dir() {
                 pending.push(entry_path);
             }
@@ -910,21 +959,6 @@ fn verify_extracted_manifest(root: &Path, plan: &RestorePlan, config: &Config) -
         bytes == plan.bytes,
         "extracted byte count differs from validated plan"
     );
-    for (path, expected) in &plan.manifest {
-        let (kind, size, link_target) = observed
-            .get(path)
-            .with_context(|| format!("extracted manifest is missing {path}"))?;
-        ensure!(kind == &expected.kind, "extracted type differs for {path}");
-        if expected.kind == FileType::File {
-            ensure!(*size == expected.size, "extracted size differs for {path}");
-        }
-        if expected.kind == FileType::Symlink {
-            ensure!(
-                link_target.as_deref() == expected.link_target.as_deref(),
-                "extracted symlink target differs for {path}"
-            );
-        }
-    }
     Ok(())
 }
 
@@ -999,7 +1033,7 @@ fn publish_original_path(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_directory_no_follow(path: &Path) -> Result<File> {
+pub fn open_directory_no_follow(path: &Path) -> Result<File> {
     validate_absolute(path)?;
     let mut directory = File::open("/")?;
     for component in path.components() {
@@ -1161,6 +1195,7 @@ mod tests {
                 max_bytes: 1024,
             },
             index: IndexConfig {
+                max_bytes: crate::config::default_index_max_bytes(),
                 path: root.join("index.sqlite3"),
             },
             schedule: ScheduleConfig {
@@ -1187,6 +1222,14 @@ mod tests {
                 systemctl_path: "/usr/bin/systemctl".into(),
             },
         }
+    }
+
+    #[test]
+    fn restore_capacity_refuses_impossible_manifest_without_creating_files() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(ensure_staging_capacity(temp.path(), u64::MAX).is_err());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        assert!(ensure_staging_capacity(temp.path(), 0).is_ok());
     }
 
     #[test]
@@ -1450,6 +1493,36 @@ mod tests {
             ]),
             ["home/la/.config/hypr", "home/la/Documents"]
         );
+    }
+
+    #[test]
+    fn existing_original_file_is_selected_and_atomically_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("video.mp4");
+        let staged = temp.path().join("restored.mp4");
+        fs::write(&target, "current").unwrap();
+        fs::write(&staged, "snapshot").unwrap();
+        let path = target.strip_prefix("/").unwrap().display().to_string();
+        assert_eq!(
+            original_publication_paths(std::slice::from_ref(&path)).unwrap(),
+            [path]
+        );
+        publish_original_path(&staged, &target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "snapshot");
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "current");
+    }
+
+    #[test]
+    fn original_publication_refuses_symlinks_and_file_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        fs::write(&file, "current").unwrap();
+        let link = temp.path().join("link");
+        symlink(&file, &link).unwrap();
+        for target in [link, file.join("child")] {
+            let path = target.strip_prefix("/").unwrap().display().to_string();
+            assert!(original_publication_paths(&[path]).is_err());
+        }
     }
 
     #[test]

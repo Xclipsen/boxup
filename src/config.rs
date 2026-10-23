@@ -163,6 +163,8 @@ pub struct RestoreConfig {
 #[serde(deny_unknown_fields)]
 pub struct IndexConfig {
     pub path: PathBuf,
+    #[serde(default = "default_index_max_bytes")]
+    pub max_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -304,7 +306,12 @@ impl Config {
         );
         for source in &self.backup.sources {
             validate_absolute(source)?;
-            ensure!(source != Path::new("/"), "backup source / is not supported");
+            if source == Path::new("/") {
+                ensure!(
+                    self.backup.one_file_system,
+                    "backup source / requires one_file_system = true"
+                );
+            }
         }
         for value in &self.backup.excludes {
             validate_text("exclude", value)?;
@@ -338,6 +345,11 @@ impl Config {
         ensure!(
             self.retention.keep_monthly <= 240,
             "keep_monthly is unreasonable"
+        );
+        ensure!(
+            self.index.max_bytes >= 16 * 1024 * 1024
+                && self.index.max_bytes <= 1024 * 1024 * 1024 * 1024,
+            "index.max_bytes must be between 16 MiB and 1 TiB"
         );
         ensure!(
             self.restore.max_files > 0,
@@ -831,6 +843,10 @@ fn lexical_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
+pub fn default_index_max_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
+}
+
 fn default_true() -> bool {
     true
 }
@@ -931,6 +947,7 @@ mod tests {
                 max_bytes: 1024,
             },
             index: IndexConfig {
+                max_bytes: crate::config::default_index_max_bytes(),
                 path: "/var/lib/boxup-index/index.sqlite3".into(),
             },
             schedule: ScheduleConfig {
@@ -1002,10 +1019,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_root_and_slashdot_backup_sources() {
+    fn root_backup_requires_one_file_system_and_paths_remain_normalized() {
         let mut config = valid_config();
         config.backup.sources = vec!["/".into()];
+        config.validate().unwrap();
+        config.backup.one_file_system = false;
         assert!(config.validate().is_err());
+        config.backup.one_file_system = true;
         config.backup.sources = vec!["/home/./user".into()];
         assert!(config.validate().is_err());
         config.backup.sources = vec!["/home//user".into()];
