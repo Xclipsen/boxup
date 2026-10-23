@@ -86,15 +86,113 @@ pub enum UiAction {
     AutomationSet {
         enabled: bool,
     },
+    /// Publish a new copy below the bound home's `Restored/Boxup/HOST`.
     RestoreCopy {
         snapshot: String,
-        path: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        paths: Vec<String>,
     },
+    /// Live, read-only preview of an in-place restore.
+    RestorePlan {
+        snapshot: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        paths: Vec<String>,
+    },
+    /// Replace live paths and keep the previous versions for undo.
     RestoreReplace {
         snapshot: String,
-        path: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        paths: Vec<String>,
+        confirmation: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    Restores,
+    RestoreUndo {
+        id: String,
+    },
+    RestoreRedo {
+        id: String,
+    },
+    RestoreDiscard {
+        id: String,
+    },
+    Items {
+        snapshot: String,
+    },
+    ItemPlan {
+        snapshot: String,
+        item: String,
+    },
+    ItemRestore {
+        snapshot: String,
+        item: String,
         confirmation: String,
     },
+    Search {
+        query: String,
+        #[serde(default)]
+        all_snapshots: bool,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_page_limit")]
+        limit: usize,
+    },
+    Versions {
+        path: String,
+    },
+    Preview {
+        snapshot: String,
+        path: String,
+    },
+}
+
+impl UiAction {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Hello => "hello",
+            Self::Status => "status",
+            Self::Snapshots => "snapshots",
+            Self::Browse { .. } => "browse",
+            Self::BackupStart => "backup_start",
+            Self::IndexRefreshStart => "index_refresh_start",
+            Self::AutomationSet { .. } => "automation_set",
+            Self::RestoreCopy { .. } => "restore_copy",
+            Self::RestorePlan { .. } => "restore_plan",
+            Self::RestoreReplace { .. } => "restore_replace",
+            Self::Restores => "restores",
+            Self::RestoreUndo { .. } => "restore_undo",
+            Self::RestoreRedo { .. } => "restore_redo",
+            Self::RestoreDiscard { .. } => "restore_discard",
+            Self::Items { .. } => "items",
+            Self::ItemPlan { .. } => "item_plan",
+            Self::ItemRestore { .. } => "item_restore",
+            Self::Search { .. } => "search",
+            Self::Versions { .. } => "versions",
+            Self::Preview { .. } => "preview",
+        }
+    }
+}
+
+/// Accept either the original single `path` or a `paths` list, never both.
+pub fn selection(path: Option<String>, paths: Vec<String>) -> Result<Vec<String>> {
+    let selected = match (path, paths.is_empty()) {
+        (Some(path), true) => vec![path],
+        (None, false) => paths,
+        (None, true) => anyhow::bail!("no restore path was selected"),
+        (Some(_), false) => anyhow::bail!("use either path or paths, not both"),
+    };
+    ensure!(
+        selected.len() <= 1000,
+        "too many restore paths in one request"
+    );
+    Ok(selected)
 }
 
 #[derive(Debug, Clone, Serialize)]

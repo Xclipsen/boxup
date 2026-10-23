@@ -67,20 +67,6 @@ enum Operation {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    RestoreOriginal {
-        #[arg(long)]
-        confirm: String,
-        snapshot: String,
-        #[arg(required = true)]
-        paths: Vec<String>,
-    },
-    RestoreSafe {
-        #[arg(long, value_name = "PATH")]
-        to: PathBuf,
-        snapshot: String,
-        #[arg(required = true)]
-        paths: Vec<String>,
-    },
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -150,9 +136,6 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         _ => {}
-    }
-    if let Operation::RestoreSafe { to, .. } = &cli.operation {
-        boxup::restore::prepare_safe_restore_target(&config, to)?;
     }
     let mut cancellation = if matches!(
         &cli.operation,
@@ -326,37 +309,6 @@ async fn run() -> Result<()> {
         Operation::RestoreOverwrite { snapshot, paths } => {
             boxup::restore::restore_overwrite_root(&backend, &config, &snapshot, &paths).await?;
         }
-        Operation::RestoreOriginal {
-            confirm,
-            snapshot,
-            paths,
-        } => {
-            ensure!(
-                confirm == "RESTORE",
-                "original-path restore confirmation did not match"
-            );
-            protect_operation_from_terminal_signals()?;
-            let output = Mutex::new(BufWriter::new(std::io::stdout()));
-            boxup::restore::restore_original_root(&backend, &config, &snapshot, &paths, |event| {
-                let _ = write_json_line(&output, &event);
-            })
-            .await?;
-        }
-        Operation::RestoreSafe {
-            to,
-            snapshot,
-            paths,
-        } => {
-            let plan = boxup::restore::restore(&backend, &config, &snapshot, &paths, &to).await?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "destination": to,
-                    "files": plan.files,
-                    "bytes": plan.bytes,
-                })
-            );
-        }
         Operation::Prepare | Operation::ValidateConfig | Operation::PrintSchedule => unreachable!(),
     }
     Ok(())
@@ -438,20 +390,6 @@ fn write_json_line<T: serde::Serialize>(
     serde_json::to_writer(&mut *output, event)?;
     writeln!(output)?;
     output.flush()?;
-    Ok(())
-}
-
-fn protect_operation_from_terminal_signals() -> Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    for kind in [
-        SignalKind::interrupt(),
-        SignalKind::terminate(),
-        SignalKind::hangup(),
-    ] {
-        let mut signals = signal(kind)?;
-        tokio::spawn(async move { while signals.recv().await.is_some() {} });
-    }
     Ok(())
 }
 
@@ -590,58 +528,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn original_restore_accepts_literal_option_shaped_paths() {
+    fn overwrite_restore_accepts_literal_option_shaped_paths() {
         let cli = Cli::try_parse_from([
             "boxup-root",
             "--config",
             "/etc/boxup/desktop.toml",
-            "restore-original",
-            "--confirm",
-            "RESTORE",
+            "restore-overwrite",
             "desktop-archive",
             "--",
             "-literal",
         ])
         .unwrap();
-        let Operation::RestoreOriginal {
-            confirm,
-            snapshot,
-            paths,
-        } = cli.operation
-        else {
-            panic!("restore-original was not parsed");
+        let Operation::RestoreOverwrite { snapshot, paths } = cli.operation else {
+            panic!("restore-overwrite was not parsed");
         };
-        assert_eq!(confirm, "RESTORE");
-        assert_eq!(snapshot, "desktop-archive");
-        assert_eq!(paths, ["-literal"]);
-    }
-
-    #[test]
-    fn safe_restore_parses_fixed_destination_and_literal_paths() {
-        let cli = Cli::try_parse_from([
-            "boxup-root",
-            "--config",
-            "/etc/boxup/desktop.toml",
-            "restore-safe",
-            "--to",
-            "/var/lib/boxup-recovery/desktop/restore-20260728T142305Z",
-            "desktop-archive",
-            "--",
-            "-literal",
-        ])
-        .unwrap();
-        let Operation::RestoreSafe {
-            to,
-            snapshot,
-            paths,
-        } = cli.operation
-        else {
-            panic!("restore-safe was not parsed");
-        };
-        assert_eq!(
-            to,
-            Path::new("/var/lib/boxup-recovery/desktop/restore-20260728T142305Z")
-        );
         assert_eq!(snapshot, "desktop-archive");
         assert_eq!(paths, ["-literal"]);
     }

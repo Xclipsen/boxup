@@ -1,18 +1,15 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, ensure};
 use boxup::config::validate_id;
-use boxup::restore::{
-    create_directory_all_no_follow, ensure_no_symlink_components, normalize_paths, restore,
-    restore_original_root,
-};
+use boxup::restore::{HomeBinding, InPlaceRequest, RestoreScope, restore, restore_in_place};
 use boxup::ui::{
     UI_PROTOCOL_VERSION, UiAction, UiRequest, cached_directory, cached_snapshots, classify_error,
-    failure, load_ui_status, public_error_message, success, validate_request,
+    failure, load_ui_status, public_error_message, selection, success, validate_request,
 };
 use boxup::{BorgBackend, Config};
 use clap::Parser;
@@ -82,22 +79,10 @@ enum RestoreStep {
     Restore,
     #[error("restored copy permissions")]
     Access,
-    #[error("rollback copy")]
-    Rollback,
 }
 
 fn action_name(action: &UiAction) -> &'static str {
-    match action {
-        UiAction::Hello => "hello",
-        UiAction::Status => "status",
-        UiAction::Snapshots => "snapshots",
-        UiAction::Browse { .. } => "browse",
-        UiAction::BackupStart => "backup_start",
-        UiAction::IndexRefreshStart => "index_refresh_start",
-        UiAction::AutomationSet { .. } => "automation_set",
-        UiAction::RestoreCopy { .. } => "restore_copy",
-        UiAction::RestoreReplace { .. } => "restore_replace",
-    }
+    action.name()
 }
 
 fn broker_error(error: &anyhow::Error) -> (&'static str, &'static str) {
@@ -121,10 +106,6 @@ fn broker_error(error: &anyhow::Error) -> (&'static str, &'static str) {
         Some(RestoreStep::Access) => (
             "restore_permissions",
             "The restore was published, but its user permissions could not be set. Check the host journal before retrying.",
-        ),
-        Some(RestoreStep::Rollback) => (
-            "restore_rollback",
-            "The rollback copy could not be saved. The original file was not replaced.",
         ),
         None => (code, public_error_message(error)),
     }
@@ -225,16 +206,20 @@ async fn handle(cli: Cli, request: UiRequest) -> Result<boxup::ui::UiEnvelope> {
             set_automation(&config.host.id, enabled).await?;
             json!({"enabled": enabled})
         }
-        UiAction::RestoreCopy { snapshot, path } => {
+        UiAction::RestoreCopy {
+            snapshot,
+            path,
+            paths,
+        } => {
+            let paths = selection(path, paths)?;
             let target = restore_target(&restore_home, &config.host.id, "restore", &request_id)?;
-            let mut restore_config = config.clone();
-            prepare_user_restore_parent(&restore_home, &target, &mut restore_config)
+            prepare_user_restore_parent(&restore_home, &target, &config)
                 .context(RestoreStep::Destination)?;
-            let backend = BorgBackend::new(&restore_config);
+            let backend = BorgBackend::new(&config);
             backend_preflight(&backend)
                 .await
                 .context(RestoreStep::Backend)?;
-            let plan = restore(&backend, &restore_config, &snapshot, &[path], &target)
+            let plan = restore(&backend, &config, &snapshot, &paths, &target)
                 .await
                 .context(RestoreStep::Restore)?;
             normalize_user_copy(&target, &restore_home).context(RestoreStep::Access)?;
@@ -248,41 +233,40 @@ async fn handle(cli: Cli, request: UiRequest) -> Result<boxup::ui::UiEnvelope> {
         UiAction::RestoreReplace {
             snapshot,
             path,
+            paths,
             confirmation,
+            label,
         } => {
             ensure!(
                 confirmation.eq_ignore_ascii_case("replace"),
                 "replacement was not confirmed"
             );
-            let normalized = normalize_paths(&config, &[path])?;
-            ensure!(normalized.len() == 1, "exactly one path must be selected");
-            let target = Path::new("/").join(&normalized[0]);
-            let metadata = fs::symlink_metadata(&target).with_context(|| {
-                format!("replacement target does not exist: {}", target.display())
-            })?;
-            ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink(),
-                "replacement target must be a regular file"
-            );
-            let rollback =
-                retain_rollback_copy(&restore_home, &config.host.id, &normalized[0], &request_id)
-                    .context(RestoreStep::Rollback)?;
+            let paths = selection(path, paths)?;
+            let home = HomeBinding::from_directory(&restore_home)?;
             let backend = BorgBackend::new(&config);
             backend_preflight(&backend)
                 .await
                 .context(RestoreStep::Backend)?;
-            let plan = restore_original_root(&backend, &config, &snapshot, &normalized, |_| {})
-                .await
-                .context(RestoreStep::Restore)?;
-            normalize_home_replacement(&target, &restore_home).context(RestoreStep::Access)?;
-            json!({
-                "replaced": target,
-                "rollback": rollback,
-                "files": plan.files,
-                "bytes": plan.bytes,
-                "snapshot_id": plan.snapshot_id,
-            })
+            let record = restore_in_place(
+                &backend,
+                &config,
+                &InPlaceRequest {
+                    snapshot,
+                    paths,
+                    scope: RestoreScope::Admin,
+                    home: Some(home),
+                    requested_by: 0,
+                    record_seed: Some(request_id.clone()),
+                    item: None,
+                    label,
+                },
+                |_| {},
+            )
+            .await
+            .context(RestoreStep::Restore)?;
+            serde_json::to_value(&record)?
         }
+        other => anyhow::bail!("unsupported action {}", other.name()),
     };
     success(request_id, data)
 }
@@ -342,7 +326,7 @@ fn restore_target(home: &Path, host: &str, kind: &str, request_id: &str) -> Resu
     Ok(home.join("Restored/Boxup").join(host).join(leaf))
 }
 
-fn prepare_user_restore_parent(home: &Path, target: &Path, config: &mut Config) -> Result<()> {
+fn prepare_user_restore_parent(home: &Path, target: &Path, config: &Config) -> Result<()> {
     ensure!(
         target.starts_with(home) && target != home,
         "restore target must remain below the configured home"
@@ -352,33 +336,7 @@ fn prepare_user_restore_parent(home: &Path, target: &Path, config: &mut Config) 
         parent == home.join("Restored/Boxup").join(&config.host.id),
         "unexpected restore parent"
     );
-    prepare_user_restore_root(home, &config.host.id)?;
-    let target_device = fs::metadata(parent)?.dev();
-    create_directory_all_no_follow(&config.restore.staging_dir, Mode::from_bits_truncate(0o700))?;
-    if fs::metadata(&config.restore.staging_dir)?.dev() != target_device {
-        let mut root = parent.to_path_buf();
-        while let Some(next) = root.parent() {
-            if fs::metadata(next)?.dev() != target_device {
-                break;
-            }
-            root = next.to_path_buf();
-        }
-        let metadata = fs::symlink_metadata(&root)?;
-        ensure!(
-            metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
-            "target filesystem root is unsafe"
-        );
-        config.restore.staging_dir = root.join(".boxup-restore").join(&config.host.id);
-        create_directory_all_no_follow(
-            &config.restore.staging_dir,
-            Mode::from_bits_truncate(0o700),
-        )?;
-        fs::set_permissions(
-            &config.restore.staging_dir,
-            fs::Permissions::from_mode(0o700),
-        )?;
-    }
-    Ok(())
+    prepare_user_restore_root(home, &config.host.id)
 }
 
 // Change only the three container directories, never earlier restored trees.
@@ -410,13 +368,6 @@ fn prepare_user_restore_root(home: &Path, host: &str) -> Result<()> {
         )?;
         fchmod(&child, Mode::from_bits_truncate(0o700))?;
         directory = child;
-    }
-    Ok(())
-}
-
-fn normalize_home_replacement(target: &Path, home: &Path) -> Result<()> {
-    if target.starts_with(home) && target != home {
-        normalize_user_copy(target, home)?;
     }
     Ok(())
 }
@@ -457,63 +408,6 @@ fn normalize_owner(path: &Path, uid: u32, gid: u32, recursive: bool) -> Result<(
     } else if metadata.is_file() {
         let executable = metadata.mode() & 0o111;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600 | executable))?;
-    }
-    Ok(())
-}
-
-fn retain_rollback_copy(
-    home: &Path,
-    host: &str,
-    archive_path: &str,
-    request_id: &str,
-) -> Result<PathBuf> {
-    prepare_user_restore_root(home, host)?;
-    let root = restore_target(home, host, "before-replace", request_id)?;
-    let destination = root.join(archive_path);
-    let parent = destination
-        .parent()
-        .context("rollback destination has no parent")?;
-    create_directory_all_no_follow(parent, Mode::from_bits_truncate(0o700))?;
-    ensure_no_symlink_components(parent)?;
-    let source = Path::new("/").join(archive_path);
-    let _input = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&source)?;
-    ensure!(
-        !destination.exists(),
-        "rollback destination unexpectedly exists"
-    );
-    let status = std::process::Command::new("/usr/bin/rsync")
-        .args(["-aHAXS", "--"])
-        .arg(&source)
-        .arg(&destination)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("failed to retain rollback copy")?;
-    ensure!(status.success(), "failed to retain rollback copy");
-    let home_metadata = fs::metadata(home)?;
-    normalize_directory_owners(&root, home_metadata.uid(), home_metadata.gid())?;
-    Ok(destination)
-}
-
-fn normalize_directory_owners(path: &Path, uid: u32, gid: u32) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() {
-        return Ok(());
-    }
-    fchownat(
-        AT_FDCWD,
-        path,
-        Some(Uid::from_raw(uid)),
-        Some(Gid::from_raw(gid)),
-        AtFlags::AT_SYMLINK_NOFOLLOW,
-    )?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    for entry in fs::read_dir(path)? {
-        normalize_directory_owners(&entry?.path(), uid, gid)?;
     }
     Ok(())
 }
@@ -645,11 +539,6 @@ mod tests {
             fs::metadata(&file).unwrap().uid(),
             fs::metadata(home.path()).unwrap().uid()
         );
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
-        normalize_home_replacement(&file, home.path()).unwrap();
-        assert_eq!(fs::read_to_string(&file).unwrap(), "restored");
-        normalize_home_replacement(&link, home.path()).unwrap();
-        normalize_home_replacement(&protected, home.path()).unwrap();
         assert_eq!(fs::metadata(&protected).unwrap().mode() & 0o777, 0o400);
         assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
     }
