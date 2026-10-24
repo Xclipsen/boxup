@@ -111,6 +111,8 @@ pub enum FakeEntry {
     Directory,
     File(Vec<u8>),
     Symlink(String),
+    /// A regular file with the owner execute bit set.
+    Executable(Vec<u8>),
 }
 
 /// One-snapshot archive. `extract` materializes selected entries and creates
@@ -155,6 +157,9 @@ impl FakeArchive {
         let (kind, size, mode, link_target) = match entry {
             FakeEntry::Directory => (FileType::Directory, 0, "drwx------", None),
             FakeEntry::File(content) => (FileType::File, content.len() as u64, "-rw-------", None),
+            FakeEntry::Executable(content) => {
+                (FileType::File, content.len() as u64, "-rwx------", None)
+            }
             FakeEntry::Symlink(target) => {
                 (FileType::Symlink, 0, "lrwxrwxrwx", Some(target.clone()))
             }
@@ -239,6 +244,10 @@ impl Backend for FakeArchive {
                     fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
                 }
                 FakeEntry::File(content) => fs::write(&target, content)?,
+                FakeEntry::Executable(content) => {
+                    fs::write(&target, content)?;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
+                }
                 FakeEntry::Symlink(link) => symlink(link, &target)?,
             }
         }

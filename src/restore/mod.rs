@@ -18,14 +18,19 @@ use crate::config::{Config, validate_absolute};
 use crate::domain::{ArchiveItem, FileType};
 use crate::jobs::{LocalLock, LockMode};
 
+pub mod archived;
 mod emergency;
 mod fsops;
 pub mod journal;
 pub mod replace;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod verify;
 
+pub use archived::{
+    ArchivedFile, ArchivedReadRefusal, MAX_ARCHIVED_READ_BYTES, read_archived_file,
+    read_archived_files,
+};
 pub use emergency::restore_overwrite_root;
 pub use fsops::{
     create_directory_all_no_follow, ensure_no_symlink_components, open_directory_no_follow,

@@ -7,6 +7,7 @@ pub mod config;
 pub mod doctor;
 pub mod domain;
 pub mod index;
+pub mod items;
 pub mod jobs;
 pub mod restore;
 pub mod setup;
