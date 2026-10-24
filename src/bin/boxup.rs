@@ -120,6 +120,11 @@ enum Commands {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Read-only health checks; never contacts the repository.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -188,6 +193,11 @@ enum AuditCommand {
         json: bool,
         #[arg(long)]
         running: bool,
+    },
+    /// Compare backup sources and one_file_system with the live mount table.
+    Sources {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -304,6 +314,11 @@ async fn run(mut cli: Cli) -> Result<()> {
         }
     }
     if is_system_profile_path(&cli.config) {
+        if let Some((report, json)) = root_report(&command) {
+            return run_root_report(&cli.config, report, json).await;
+        }
+    }
+    if is_system_profile_path(&cli.config) {
         if matches!(&command, Commands::Backup { .. }) {
             let snapshot = invoke_root_backup(&cli.config).await?;
             println!("{}", snapshot.name);
@@ -341,6 +356,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         | Commands::Ui { .. }
         | Commands::Search { .. }
         | Commands::Audit { .. }
+        | Commands::Doctor { .. }
         | Commands::Config { .. }
         | Commands::Automation { .. }
         | Commands::Setup => false,
@@ -608,6 +624,30 @@ async fn run(mut cli: Cli) -> Result<()> {
                 }
             }
         }
+        Commands::Audit {
+            command: AuditCommand::Sources { json },
+        } => {
+            print_source_audit(&boxup::audit::audit_current(&config), json)?;
+        }
+        Commands::Doctor { json } => {
+            let audit = boxup::audit::audit_current(&config);
+            let report = boxup::doctor::run_doctor(&boxup::doctor::DoctorInput {
+                host: &config.host.id,
+                repository_location: &config.repository.location,
+                index_path: &config.index.path,
+                state_dir: &config.backup.state_dir,
+                due_hours: config.schedule.due_hours,
+                backup_timer: Some(backup_timer_enabled(&config.host.id)),
+                profile: Some(boxup::doctor::ProfileInput {
+                    config: &config,
+                    credential_owner: nix::unistd::Uid::effective().as_raw(),
+                    audit: &audit,
+                }),
+                system_profile: None,
+                now: utc_now(),
+            });
+            print_doctor(&report, json)?;
+        }
     }
     Ok(())
 }
@@ -620,6 +660,17 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
         let snapshot = invoke_root_backup(&browse.system_profile).await?;
         println!("{}", snapshot.name);
         return Ok(());
+    }
+    // Read-only reports run before taking the state lock so an active backup
+    // never blocks them.
+    match &command {
+        Commands::Doctor { json } => return run_browse_doctor(&browse, *json),
+        Commands::Audit {
+            command: AuditCommand::Sources { json },
+        } => {
+            return run_root_report(&browse.system_profile, RootReport::AuditSources, *json).await;
+        }
+        _ => {}
     }
     let status_only = matches!(&command, Commands::Status { .. } | Commands::Ui { .. });
     let lock = (!status_only)
@@ -1205,6 +1256,10 @@ fn supports_auto_browse(command: &Commands) -> bool {
             | Commands::Index {
                 command: IndexCommand::Refresh | IndexCommand::Compact,
             }
+            | Commands::Doctor { .. }
+            | Commands::Audit {
+                command: AuditCommand::Sources { .. },
+            }
     )
 }
 
@@ -1582,6 +1637,126 @@ async fn invoke_root_restore(config: &Path, args: &RestoreArgs) -> Result<()> {
     Ok(())
 }
 
+/// Read-only reports that need the root-only system profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootReport {
+    AuditSources,
+    Doctor,
+}
+
+fn root_report(command: &Commands) -> Option<(RootReport, bool)> {
+    match command {
+        Commands::Audit {
+            command: AuditCommand::Sources { json },
+        } => Some((RootReport::AuditSources, *json)),
+        Commands::Doctor { json } => Some((RootReport::Doctor, *json)),
+        _ => None,
+    }
+}
+
+/// Runs a fixed read-only report in the privileged helper, which always emits
+/// JSON, and renders it here so both output formats behave identically.
+async fn run_root_report(config: &Path, report: RootReport, json: bool) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    const REPORT_LIMIT: u64 = 16 * 1024 * 1024;
+    let mut command = if nix::unistd::Uid::effective().is_root() {
+        Command::new("/usr/lib/boxup/boxup-root")
+    } else {
+        let mut command = Command::new("/usr/bin/pkexec");
+        command.arg("/usr/lib/boxup/boxup-root");
+        command
+    };
+    command
+        .arg("--config")
+        .arg(config)
+        .arg(match report {
+            RootReport::AuditSources => "audit-sources",
+            RootReport::Doctor => "doctor",
+        })
+        .arg("--json")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .context("failed to execute fixed privileged helper")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("privileged helper output was unavailable")?;
+    let mut output = Vec::new();
+    stdout
+        .take(REPORT_LIMIT + 1)
+        .read_to_end(&mut output)
+        .await
+        .context("failed to read privileged report")?;
+    if output.len() as u64 > REPORT_LIMIT {
+        let _ = child.kill().await;
+        bail!("privileged report exceeds the safety limit");
+    }
+    let status = child
+        .wait()
+        .await
+        .context("failed to wait for fixed privileged helper")?;
+    match report {
+        RootReport::AuditSources => {
+            ensure!(status.success(), "privileged operation failed");
+            let audit: boxup::audit::SourceAudit = serde_json::from_slice(&output)
+                .context("privileged helper returned an invalid source audit")?;
+            print_source_audit(&audit, json)
+        }
+        RootReport::Doctor => {
+            // The helper exits non-zero when the report contains errors.
+            let Ok(doctor) = serde_json::from_slice::<boxup::doctor::DoctorReport>(&output) else {
+                bail!("privileged operation failed");
+            };
+            print_doctor(&doctor, json)
+        }
+    }
+}
+
+fn run_browse_doctor(browse: &BrowseConfig, json: bool) -> Result<()> {
+    let report = boxup::doctor::run_doctor(&boxup::doctor::DoctorInput {
+        host: &browse.host,
+        repository_location: &browse.repository_location,
+        index_path: &browse.index_path,
+        state_dir: &browse.state_dir,
+        due_hours: browse.due_hours,
+        backup_timer: Some(backup_timer_enabled(&browse.host)),
+        profile: None,
+        system_profile: Some(&browse.system_profile),
+        now: utc_now(),
+    });
+    print_doctor(&report, json)
+}
+
+fn print_source_audit(audit: &boxup::audit::SourceAudit, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(audit)?);
+    } else {
+        print!("{}", boxup::audit::render_text(audit));
+    }
+    Ok(())
+}
+
+fn print_doctor(report: &boxup::doctor::DoctorReport, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        print!("{}", boxup::doctor::render_text(report));
+    }
+    std::io::stdout().flush()?;
+    let errors = report
+        .checks
+        .iter()
+        .filter(|check| check.severity == boxup::doctor::Severity::Error)
+        .count();
+    ensure!(errors == 0, "doctor found {errors} error(s)");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1660,6 +1835,33 @@ mod tests {
         fs::write(directory.join("server-browse.toml"), "").unwrap();
         let error = discover_browse_config_in(&directory).unwrap_err();
         assert!(error.to_string().contains("multiple browse profiles"));
+    }
+
+    #[test]
+    fn doctor_and_source_audit_parse_and_delegate_to_fixed_reports() {
+        let cli = Cli::try_parse_from(["boxup", "doctor", "--json"]).unwrap();
+        assert!(matches!(cli.command, Commands::Doctor { json: true }));
+        assert!(supports_auto_browse(&cli.command));
+        assert_eq!(root_report(&cli.command), Some((RootReport::Doctor, true)));
+        assert!(delegated_operation(&cli.command).is_none());
+
+        let cli = Cli::try_parse_from(["boxup", "audit", "sources"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Audit {
+                command: AuditCommand::Sources { json: false }
+            }
+        ));
+        assert!(supports_auto_browse(&cli.command));
+        assert_eq!(
+            root_report(&cli.command),
+            Some((RootReport::AuditSources, false))
+        );
+
+        let cli = Cli::try_parse_from(["boxup", "audit", "docker", "--json"]).unwrap();
+        assert!(!supports_auto_browse(&cli.command));
+        assert_eq!(root_report(&cli.command), None);
+        assert!(Cli::try_parse_from(["boxup", "doctor", "--fix"]).is_err());
     }
 
     #[test]

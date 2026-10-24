@@ -311,6 +311,15 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         let inventory_dir = self.config.backup.state_dir.join("inventory");
         create_private_dir(&inventory_dir)?;
         let inventory = inventory_dir.join(format!("{archive_name}.json"));
+        // Best effort by construction: unavailable facts become null plus a note
+        // and never fail the backup. Every command is bounded by its own timeout.
+        let system = heartbeat_operation(
+            async {
+                Ok(crate::system::collect_system_inventory(&self.config.backup.sources).await)
+            },
+            reporter,
+        )
+        .await?;
         let inventory_value = serde_json::json!({
             "archive": archive_name,
             "created_at": utc_now(),
@@ -318,6 +327,7 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
             "excludes": self.config.backup.excludes,
             "docker": audit,
             "docker_staged_sources": docker_snapshot.as_ref().map(|snapshot| &snapshot.staged_sources),
+            "system": system,
         });
         write_atomic(&inventory, &serde_json::to_vec_pretty(&inventory_value)?)?;
 
