@@ -380,7 +380,7 @@ fn build_plan(
                 .filter(|item| archive_path_matches(&item.path, root))
             {
                 ensure!(
-                    item.uid.is_none_or(|uid| uid == home.uid),
+                    item.uid == Some(home.uid),
                     super::ForeignOwner(target.display().to_string())
                 );
             }

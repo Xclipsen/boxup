@@ -672,7 +672,8 @@ fn restore_records_check(input: &DoctorInput<'_>) -> DoctorCheck {
             );
         }
     };
-    let (mut total, mut prepared, mut publishing, mut invalid) = (0usize, 0usize, 0usize, 0usize);
+    let (mut total, mut prepared, mut publishing, mut partial, mut invalid) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
     for entry in entries.flatten().take(MAX_RESTORE_RECORDS) {
         let path = entry.path();
         if path.extension().is_none_or(|extension| extension != "json") {
@@ -692,6 +693,7 @@ fn restore_records_check(input: &DoctorInput<'_>) -> DoctorCheck {
         match state.as_deref() {
             Some("prepared") => prepared += 1,
             Some("publishing") => publishing += 1,
+            Some("partial") => partial += 1,
             Some(_) => {}
             None => invalid += 1,
         }
@@ -710,8 +712,13 @@ fn restore_records_check(input: &DoctorInput<'_>) -> DoctorCheck {
             ),
             hint,
         )
-    } else if prepared > 0 || invalid > 0 {
+    } else if prepared > 0 || partial > 0 || invalid > 0 {
         let mut parts = Vec::new();
+        if partial > 0 {
+            parts.push(format!(
+                "{partial} restore(s) were only partly applied after an interruption; undo or redo them with 'boxup restores'"
+            ));
+        }
         if prepared > 0 {
             parts.push(format!(
                 "{prepared} prepared restore(s) were never published"
@@ -1502,6 +1509,9 @@ mod tests {
         fs::write(restores.join("ignored.tmp"), "x").unwrap();
         let report = evaluate(&fixture, true, Some(true), crate::domain::utc_now());
         assert_eq!(severity(&report, "interrupted_restores"), Severity::Ok);
+        fs::write(restores.join("p.json"), r#"{"state":"partial"}"#).unwrap();
+        let report = evaluate(&fixture, true, Some(true), crate::domain::utc_now());
+        assert_eq!(severity(&report, "interrupted_restores"), Severity::Warn);
         fs::write(restores.join("b.json"), r#"{"state":"prepared"}"#).unwrap();
         fs::write(restores.join("c.json"), "not json").unwrap();
         let report = evaluate(&fixture, true, Some(true), crate::domain::utc_now());
