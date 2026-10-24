@@ -67,6 +67,12 @@ const CACHED_PAGE: usize = 1_000;
 /// Item IDs written to restore records are bounded by the journal.
 const MAX_RECORDED_ITEM_BYTES: usize = 256;
 
+/// The live snapshot does not contain the item. Clients get a typed refusal
+/// instead of a generic restore failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{0} is not in the snapshot")]
+pub struct NotInSnapshot(pub &'static str);
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
@@ -247,6 +253,11 @@ pub struct ResolvedItem {
 }
 
 impl ResolvedItem {
+    /// The item ID as recorded in the restore journal, if it fits.
+    pub fn recorded_id(&self) -> Option<String> {
+        (self.id.len() <= MAX_RECORDED_ITEM_BYTES).then(|| self.id.clone())
+    }
+
     /// Build the in-place restore request for this item. The restore repeats
     /// every live validation; the request only carries the literal paths.
     pub fn in_place_request(
@@ -263,7 +274,7 @@ impl ResolvedItem {
             home,
             requested_by,
             record_seed,
-            item: (self.id.len() <= MAX_RECORDED_ITEM_BYTES).then(|| self.id.clone()),
+            item: self.recorded_id(),
             remap: None,
             label: Some(self.label.clone()),
         }
@@ -622,10 +633,7 @@ pub async fn resolve_live<B: Backend + ?Sized>(
         }
     };
     resolution.paths = minimal_restore_paths(resolution.paths);
-    ensure!(
-        !resolution.paths.is_empty(),
-        "this item is not in the snapshot"
-    );
+    ensure!(!resolution.paths.is_empty(), NotInSnapshot("this item"));
     for path in &resolution.paths {
         validate_archive_path(path)?;
         check_protected(config, path)?;
@@ -682,9 +690,7 @@ async fn resolve_path<B: Backend + ?Sized>(
 ) -> Result<Resolution> {
     check_protected(config, path)?;
     let listed = list_selected(backend, &snapshot.name, &[path.to_owned()]).await?;
-    let item = listed
-        .get(path)
-        .context("this path is not in the snapshot")?;
+    let item = listed.get(path).context(NotInSnapshot("this path"))?;
     let description = match item.kind {
         FileType::Directory => "Folder",
         FileType::File => "File",
@@ -740,7 +746,7 @@ async fn resolve_definition<B: Backend + ?Sized>(
             None => missing_paths.push(path),
         }
     }
-    ensure!(!paths.is_empty(), "this item is not in the snapshot");
+    ensure!(!paths.is_empty(), NotInSnapshot("this item"));
     Ok(Resolution {
         kind: definition.kind,
         label: definition.label,

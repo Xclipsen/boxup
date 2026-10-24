@@ -121,7 +121,7 @@ fn read(path: &Path) -> String {
 }
 
 #[tokio::test]
-async fn hello_reports_scope_home_and_only_wired_actions() {
+async fn hello_reports_scope_home_and_all_actions() {
     let fixture = Fixture::new();
     let archive = FakeArchive::new();
     for (broker, scope) in [(fixture.session(), "session"), (fixture.admin(0), "admin")] {
@@ -137,10 +137,6 @@ async fn hello_reports_scope_home_and_only_wired_actions() {
             "restore_plan",
             "restore_replace",
             "restores",
-        ] {
-            assert!(capabilities.iter().any(|capability| capability == action));
-        }
-        for action in [
             "items",
             "item_plan",
             "item_restore",
@@ -148,30 +144,7 @@ async fn hello_reports_scope_home_and_only_wired_actions() {
             "versions",
             "preview",
         ] {
-            assert!(!capabilities.iter().any(|capability| capability == action));
-        }
-    }
-}
-
-#[tokio::test]
-async fn unwired_actions_are_typed_unsupported_in_both_scopes() {
-    let fixture = Fixture::new();
-    let archive = FakeArchive::new();
-    let actions = [
-        json!({"action": "items", "snapshot": "test-archive"}),
-        json!({"action": "item_plan", "snapshot": "test-archive", "item": "path:x"}),
-        json!({"action": "item_restore", "snapshot": "test-archive", "item": "path:x",
-            "confirmation": "replace"}),
-        json!({"action": "search", "query": "notes"}),
-        json!({"action": "versions", "path": "home/x"}),
-        json!({"action": "preview", "snapshot": "test-archive", "path": "home/x"}),
-    ];
-    for broker in [fixture.session(), fixture.admin(0)] {
-        for action in &actions {
-            assert_eq!(
-                error_code(&broker, &archive, action.clone()).await,
-                "unsupported_action"
-            );
+            assert!(capabilities.iter().any(|capability| capability == action));
         }
     }
 }

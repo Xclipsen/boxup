@@ -28,8 +28,8 @@ pub(crate) mod test_support;
 mod verify;
 
 pub use archived::{
-    ArchivedFile, ArchivedReadRefusal, MAX_ARCHIVED_READ_BYTES, read_archived_file,
-    read_archived_files,
+    ArchivedFile, ArchivedPreview, ArchivedReadRefusal, MAX_ARCHIVED_READ_BYTES,
+    preview_archived_file, read_archived_file, read_archived_files,
 };
 pub use emergency::restore_overwrite_root;
 pub use fsops::{

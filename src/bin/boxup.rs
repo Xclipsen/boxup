@@ -97,6 +97,11 @@ enum Commands {
     Restore(RestoreArgs),
     /// List, undo, redo or discard in-place restores.
     Restores(RestoresArgs),
+    /// Restore items: Omarchy plugins, themes, app settings and folders.
+    Items {
+        #[command(subcommand)]
+        command: ItemsCommand,
+    },
     Mount {
         snapshot: String,
         target: PathBuf,
@@ -206,6 +211,33 @@ enum BackupCommand {
     Run,
 }
 
+#[derive(Subcommand, Clone)]
+enum ItemsCommand {
+    /// Suggest items of a cached snapshot (newest by default); not live-validated.
+    List {
+        snapshot: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve an item against the live archive and show what would change.
+    Plan {
+        snapshot: String,
+        item: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace an item in place; previous versions are kept for undo.
+    Restore {
+        snapshot: String,
+        item: String,
+        /// Confirm without typing 'replace'.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum UiCommand {
     Status,
@@ -235,6 +267,10 @@ enum UiCommand {
     /// Cached version history of one archive path.
     Versions {
         path: String,
+    },
+    /// Cached restore item suggestions for $HOME.
+    Items {
+        snapshot: String,
     },
 }
 
@@ -308,6 +344,10 @@ struct RestoreArgs {
     /// Confirm --in-place without typing 'replace'.
     #[arg(long, requires = "in_place")]
     yes: bool,
+    /// Publish paths of this archived home (home/NAME, var/home/NAME or root)
+    /// into your home; administrator only.
+    #[arg(long, value_name = "ARCHIVED_HOME", requires = "in_place")]
+    from_home: Option<String>,
     #[arg(long)]
     overwrite: bool,
     #[arg(long)]
@@ -523,6 +563,9 @@ async fn run(mut cli: Cli) -> Result<()> {
             command: IndexCommand::Compact,
         } => false,
         Commands::Restore(args) if args.overwrite => false,
+        Commands::Items {
+            command: ItemsCommand::List { .. },
+        } => false,
         Commands::Snapshots { live, .. } | Commands::Ls { live, .. } => *live || !index_usable,
         _ => true,
     };
@@ -531,10 +574,7 @@ async fn run(mut cli: Cli) -> Result<()> {
     }
     if let Some(operation) = operation {
         // A user-owned profile restores in-process, bound to the caller's home.
-        let scope = BrokerScope::Admin {
-            restore_home: HomeBinding::from_directory(&current_home()?)?,
-            requested_by: nix::unistd::Uid::effective().as_raw(),
-        };
+        let scope = local_scope()?;
         let mut channel = RestoreChannel::Local {
             config: &config,
             backend: &backend,
@@ -682,7 +722,9 @@ async fn run(mut cli: Cli) -> Result<()> {
                 );
             }
         }
-        Commands::Restores(_) => unreachable!("restore history is handled before dispatch"),
+        Commands::Restores(_) | Commands::Items { .. } => {
+            unreachable!("restore history and items are handled before dispatch")
+        }
         Commands::Mount { snapshot, target } => {
             validate_mountpoint(&target)?;
             backend.mount(&snapshot, &target).await?;
@@ -1023,7 +1065,7 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
             unreachable!("recovery and package commands are handled before profile loading")
         }
         _ => bail!(
-            "--browse-config supports only backup, automation, status, ui, snapshots, ls, search, versions, index refresh and compact, rehearse, doctor, audit sources, restore without --to, and restores"
+            "--browse-config supports only backup, automation, status, ui, snapshots, ls, search, versions, index refresh and compact, rehearse, doctor, audit sources, restore without --to, restores, and items"
         ),
     }
     Ok(())
@@ -1155,19 +1197,34 @@ fn print_ui_command(
             all_snapshots,
             offset,
             limit,
-        } => serde_json::to_value(boxup::ui::cached_search(
-            index_path,
-            repository_location,
-            &query,
-            all_snapshots,
-            offset,
-            limit,
-        )?)?,
-        UiCommand::Versions { path } => serde_json::to_value(boxup::ui::cached_versions(
-            index_path,
-            repository_location,
-            &path,
-        )?)?,
+        } => {
+            let mut data = serde_json::to_value(boxup::ui::cached_search(
+                index_path,
+                repository_location,
+                &query,
+                all_snapshots,
+                offset,
+                limit,
+            )?)?;
+            data["source"] = json!("cache");
+            data
+        }
+        UiCommand::Versions { path } => {
+            let path = boxup::ui::archive_path(&path)?;
+            let versions = boxup::ui::cached_versions(index_path, repository_location, &path)?;
+            json!({"source": "cache", "path": path, "versions": versions})
+        }
+        UiCommand::Items { snapshot } => {
+            // Runs as the calling user and reads only the cache.
+            let (context, notes) = local_scope()?.item_context()?;
+            let items = boxup::items::discover_cached(
+                &Index::open_read_only(index_path)?,
+                repository_location,
+                &snapshot,
+                &context,
+            )?;
+            json!({"source": "cache", "snapshot": snapshot, "items": items, "notes": notes})
+        }
     };
     println!(
         "{}",
@@ -1652,6 +1709,7 @@ fn supports_auto_browse(command: &Commands) -> bool {
                 | Commands::Rehearse(_)
                 | Commands::Versions { .. }
                 | Commands::Restores(_)
+                | Commands::Items { .. }
                 | Commands::Index {
                     command: IndexCommand::Refresh | IndexCommand::Compact,
                 }
@@ -2458,11 +2516,13 @@ enum RestoreOperation {
         snapshot: String,
         paths: Vec<String>,
         yes: bool,
+        from_home: Option<String>,
     },
     History {
         command: Option<RestoresCommand>,
         json: bool,
     },
+    Items(ItemsCommand),
 }
 
 fn restore_operation(command: &Commands) -> Result<Option<RestoreOperation>> {
@@ -2475,6 +2535,7 @@ fn restore_operation(command: &Commands) -> Result<Option<RestoreOperation>> {
                     snapshot: args.snapshot.clone(),
                     paths: args.paths.clone(),
                     yes: args.yes,
+                    from_home: args.from_home.clone(),
                 }
             } else {
                 RestoreOperation::Copy {
@@ -2487,6 +2548,7 @@ fn restore_operation(command: &Commands) -> Result<Option<RestoreOperation>> {
             command: args.command.clone(),
             json: args.json,
         }),
+        Commands::Items { command } => Some(RestoreOperation::Items(command.clone())),
         _ => None,
     })
 }
@@ -2543,6 +2605,43 @@ impl BrokerRoute {
         // plan and its replacement are served by the same scope.
         self.admin = true;
         self.command(BrokerKind::Admin).call(action).await
+    }
+}
+
+/// In-process scope of a user-owned profile, bound to the caller's home.
+fn local_scope() -> Result<BrokerScope> {
+    Ok(BrokerScope::Admin {
+        restore_home: HomeBinding::from_directory(&current_home()?)?,
+        requested_by: nix::unistd::Uid::effective().as_raw(),
+    })
+}
+
+/// Send one protocol action: through the broker route for a system profile,
+/// or through the same broker logic in-process for a user-owned profile.
+async fn channel_call(
+    channel: &mut RestoreChannel<'_>,
+    action: Value,
+    session_allowed: bool,
+) -> Result<Value> {
+    match channel {
+        RestoreChannel::Broker(route) => route.call(action, session_allowed).await,
+        RestoreChannel::Local {
+            config,
+            backend,
+            scope,
+        } => {
+            let request_id = boxup::broker::client::new_request_id();
+            let request = serde_json::from_slice(&boxup::broker::client::request_bytes(
+                &request_id,
+                action,
+            )?)?;
+            let broker = boxup::broker::Broker::new(config, scope.clone(), &boxup::broker::Systemd);
+            broker
+                .handle(*backend, request)
+                .await?
+                .data
+                .context("the restore returned no data")
+        }
     }
 }
 
@@ -2606,10 +2705,12 @@ async fn run_restore_operation(
             snapshot,
             paths,
             yes,
-        } => restore_replace(channel, &snapshot, &paths, yes, command_hint).await?,
+            from_home,
+        } => restore_replace(channel, &snapshot, &paths, yes, from_home, command_hint).await?,
         RestoreOperation::History { command, json } => {
             restore_history(channel, command, json).await?;
         }
+        RestoreOperation::Items(command) => run_items(channel, command, command_hint).await?,
     }
     Ok(())
 }
@@ -2653,24 +2754,32 @@ async fn restore_replace(
     snapshot: &str,
     paths: &[String],
     yes: bool,
+    from_home: Option<String>,
     command_hint: &str,
 ) -> Result<()> {
+    // Remapping another installation's home is an administrator restore.
+    let session_allowed =
+        |route: &BrokerRoute| from_home.is_none() && paths_inside_home(paths, &route.home);
     let plan: PlanView = match channel {
         RestoreChannel::Local {
             config,
             backend,
             scope,
         } => {
-            let request = scope.in_place_request(snapshot.into(), paths.to_vec(), None, None);
+            let request = scope.remapped_request(
+                scope.in_place_request(snapshot.into(), paths.to_vec(), None, None),
+                from_home.clone(),
+            )?;
             serde_json::from_value(serde_json::to_value(
                 plan_in_place(*backend, config, &request).await?,
             )?)?
         }
         RestoreChannel::Broker(route) => {
-            let inside = paths_inside_home(paths, &route.home);
+            let inside = session_allowed(route);
             let data = route
                 .call(
-                    json!({"action": "restore_plan", "snapshot": snapshot, "paths": paths}),
+                    json!({"action": "restore_plan", "snapshot": snapshot, "paths": paths,
+                        "from_home": from_home}),
                     inside,
                 )
                 .await?;
@@ -2689,7 +2798,10 @@ async fn restore_replace(
             backend,
             scope,
         } => {
-            let request = scope.in_place_request(snapshot.into(), paths.to_vec(), None, None);
+            let request = scope.remapped_request(
+                scope.in_place_request(snapshot.into(), paths.to_vec(), None, None),
+                from_home.clone(),
+            )?;
             let last = std::cell::Cell::new(None);
             let record = restore_in_place(*backend, config, &request, |progress| {
                 if last.replace(Some(progress.phase)) != Some(progress.phase) {
@@ -2700,11 +2812,11 @@ async fn restore_replace(
             RestoreSummary::from(&record)
         }
         RestoreChannel::Broker(route) => {
-            let inside = paths_inside_home(paths, &route.home);
+            let inside = session_allowed(route);
             let data = route
                 .call(
                     json!({"action": "restore_replace", "snapshot": snapshot, "paths": paths,
-                        "confirmation": "replace"}),
+                        "confirmation": "replace", "from_home": from_home}),
                     inside,
                 )
                 .await?;
@@ -2787,6 +2899,280 @@ async fn restore_history(
         }
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct ItemListView {
+    snapshot: String,
+    items: Vec<ItemSummaryView>,
+    #[serde(default)]
+    notes: Vec<ItemNoteView>,
+}
+
+#[derive(Deserialize)]
+struct ItemSummaryView {
+    id: String,
+    label: String,
+    description: String,
+    paths: Vec<String>,
+    present_paths: usize,
+    notes: Vec<ItemNoteView>,
+}
+
+#[derive(Deserialize)]
+struct ItemNoteView {
+    level: String,
+    message: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResolvedItemView {
+    label: String,
+    snapshot: String,
+    missing_paths: Vec<String>,
+    notes: Vec<ItemNoteView>,
+    running_apps: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PostActionView {
+    #[serde(rename = "type")]
+    kind: String,
+    description: String,
+    #[serde(default)]
+    argv: Option<Vec<String>>,
+}
+
+async fn run_items(
+    channel: &mut RestoreChannel<'_>,
+    command: ItemsCommand,
+    command_hint: &str,
+) -> Result<()> {
+    match command {
+        ItemsCommand::List { snapshot, json } => {
+            let snapshot = match snapshot {
+                Some(snapshot) => snapshot,
+                None => {
+                    let snapshots =
+                        channel_call(channel, json!({"action": "snapshots"}), true).await?;
+                    snapshots
+                        .get(0)
+                        .and_then(|snapshot| snapshot.get("name"))
+                        .and_then(Value::as_str)
+                        .context("the browsing cache has no snapshots; run boxup index refresh")?
+                        .to_owned()
+                }
+            };
+            let data = channel_call(
+                channel,
+                json!({"action": "items", "snapshot": snapshot}),
+                true,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+                return Ok(());
+            }
+            let list: ItemListView = serde_json::from_value(data)?;
+            println!(
+                "Restore items in {} (cached index data, not live-validated):",
+                list.snapshot
+            );
+            print_notes(&list.notes);
+            for item in &list.items {
+                println!(
+                    "  {:<40} {} ({}; {}/{} paths cached)",
+                    boxup::audit::printable(&item.id),
+                    boxup::audit::printable(&item.label),
+                    boxup::audit::printable(&item.description),
+                    item.present_paths,
+                    item.paths.len()
+                );
+                for note in &item.notes {
+                    println!(
+                        "      {}: {}",
+                        note.level,
+                        boxup::audit::printable(&note.message)
+                    );
+                }
+            }
+            if list.items.is_empty() {
+                println!("  No items found.");
+            }
+            println!(
+                "Plan one with: {command_hint} items plan {} ITEM",
+                boxup::audit::printable(&list.snapshot)
+            );
+        }
+        ItemsCommand::Plan {
+            snapshot,
+            item,
+            json,
+        } => {
+            let data = channel_call(
+                channel,
+                json!({"action": "item_plan", "snapshot": snapshot, "item": item}),
+                true,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+                return Ok(());
+            }
+            print_item_plan(&data)?;
+        }
+        ItemsCommand::Restore {
+            snapshot,
+            item,
+            yes,
+            json,
+        } => {
+            let data = channel_call(
+                channel,
+                json!({"action": "item_plan", "snapshot": snapshot, "item": item}),
+                true,
+            )
+            .await?;
+            if !json {
+                print_item_plan(&data)?;
+            }
+            let resolved: ResolvedItemView = serde_json::from_value(data["item"].clone())?;
+            ensure!(
+                resolved.running_apps.is_empty(),
+                "close {} before restoring this item",
+                resolved.running_apps.join(", ")
+            );
+            let plan: PlanView = serde_json::from_value(data["plan"].clone())?;
+            if plan.entries.iter().all(|entry| entry.action == "unchanged") {
+                println!("Nothing to restore: the item already matches the snapshot.");
+                return Ok(());
+            }
+            confirm_replacement(yes)?;
+            let data = channel_call(
+                channel,
+                json!({"action": "item_restore", "snapshot": resolved.snapshot,
+                    "item": item, "confirmation": "replace"}),
+                true,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+                return Ok(());
+            }
+            let summary: RestoreSummary = serde_json::from_value(data["restore"].clone())?;
+            print_replacement(&summary, command_hint);
+            let actions: Vec<PostActionView> =
+                serde_json::from_value(data["post_actions"].clone()).unwrap_or_default();
+            run_post_actions(&actions)?;
+        }
+    }
+    Ok(())
+}
+
+fn print_notes(notes: &[ItemNoteView]) {
+    for note in notes {
+        match &note.path {
+            Some(path) => println!(
+                "  {}: {} (/{})",
+                note.level,
+                boxup::audit::printable(&note.message),
+                boxup::audit::printable(path)
+            ),
+            None => println!(
+                "  {}: {}",
+                note.level,
+                boxup::audit::printable(&note.message)
+            ),
+        }
+    }
+}
+
+fn print_item_plan(data: &Value) -> Result<()> {
+    let item: ResolvedItemView = serde_json::from_value(data["item"].clone())?;
+    let plan: PlanView = serde_json::from_value(data["plan"].clone())?;
+    println!("Item: {}", boxup::audit::printable(&item.label));
+    print_notes(&item.notes);
+    for path in &item.missing_paths {
+        println!("  not in the snapshot: /{}", boxup::audit::printable(path));
+    }
+    if !item.running_apps.is_empty() {
+        println!(
+            "  close before restoring: {}",
+            boxup::audit::printable(&item.running_apps.join(", "))
+        );
+    }
+    print_plan(&plan);
+    Ok(())
+}
+
+/// Follow-up actions are suggestions. On a terminal, each one runs only after
+/// its own confirmation, as the calling user and without a shell; anything
+/// outside the fixed allowlist is shown but never run.
+fn run_post_actions(actions: &[PostActionView]) -> Result<()> {
+    if actions.is_empty() {
+        return Ok(());
+    }
+    println!("Suggested follow-up actions:");
+    let home = current_home().ok();
+    let interactive = std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && !nix::unistd::Uid::effective().is_root();
+    for action in actions {
+        let description = boxup::audit::printable(&action.description);
+        let Some(argv) = action
+            .argv
+            .as_deref()
+            .filter(|argv| post_action_allowed(&action.kind, argv, home.as_deref()))
+        else {
+            println!("  - {description}");
+            continue;
+        };
+        let shown = boxup::audit::printable(&argv.join(" "));
+        println!("  - {description}\n      {shown}");
+        if !interactive {
+            continue;
+        }
+        print!("    Run it now? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            continue;
+        }
+        match std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .status()
+        {
+            Ok(status) if status.success() => println!("    Done."),
+            Ok(status) => println!("    Failed with {status}."),
+            Err(error) => println!("    Could not start: {error}"),
+        }
+    }
+    Ok(())
+}
+
+fn post_action_allowed(kind: &str, argv: &[String], home: Option<&Path>) -> bool {
+    let Some(program) = argv.first() else {
+        return false;
+    };
+    match kind {
+        "omarchy_plugin_rescan" => program == "omarchy-shell",
+        "omarchy_plugin_enable" | "omarchy_theme_set" => program == "omarchy",
+        "hyprland_reload" => program == "hyprctl",
+        "run_install_script" => {
+            let path = Path::new(program);
+            argv.len() == 1
+                && path.is_absolute()
+                && path.file_name() == Some(std::ffi::OsStr::new("install"))
+                && path
+                    .components()
+                    .all(|part| !matches!(part, std::path::Component::ParentDir))
+                && home.is_some_and(|home| path.starts_with(home) && path != home)
+        }
+        _ => false,
+    }
 }
 
 fn confirm_replacement(yes: bool) -> Result<()> {

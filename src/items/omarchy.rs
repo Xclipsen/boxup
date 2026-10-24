@@ -19,8 +19,8 @@ use nix::sys::stat::{Mode, SFlag, fstatat};
 use serde_json::Value;
 
 use super::{
-    CachedTree, ItemContext, ItemKind, ItemNote, ItemSummary, PostAction, Resolution, argv,
-    check_protected, child_name, validate_item_name,
+    CachedTree, ItemContext, ItemKind, ItemNote, ItemSummary, NotInSnapshot, PostAction,
+    Resolution, argv, check_protected, child_name, validate_item_name,
 };
 use crate::backend::Backend;
 use crate::config::Config;
@@ -547,7 +547,7 @@ pub(super) async fn resolve_plugin<B: Backend + ?Sized>(
     let listed = list_selected(backend, &snapshot.name, std::slice::from_ref(&plugin)).await?;
     let entry = listed
         .get(&plugin)
-        .context("this Omarchy plugin is not in the snapshot")?;
+        .context(NotInSnapshot("this Omarchy plugin"))?;
     let mut paths = vec![plugin.clone()];
     let mut notes = Vec::new();
     let mut post_actions = Vec::new();
@@ -708,7 +708,7 @@ pub(super) async fn resolve_theme<B: Backend + ?Sized>(
     let listed = list_selected(backend, &snapshot.name, &selection).await?;
     let entry = listed
         .get(&theme)
-        .context("this Omarchy theme is not in the snapshot")?;
+        .context(NotInSnapshot("this Omarchy theme"))?;
     let mut paths = vec![theme.clone()];
     let mut notes = Vec::new();
     if entry.kind == FileType::Symlink {

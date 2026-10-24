@@ -18,15 +18,22 @@ use serde_json::json;
 
 use crate::backend::Backend;
 use crate::config::{Config, validate_id};
+use crate::index::Index;
+use crate::items::{
+    ItemContext, ItemNote, ResolvedItem, discover_cached, load_custom_items, resolve_live,
+};
 use crate::restore::journal::{EntryKind, EntryState, RecordState, RestoreRecord, load_record};
+use crate::restore::replace::HomeRemap;
 use crate::restore::{
-    HomeBinding, InPlaceRequest, RestoreScope, discard_restore, list_restores, normalize_paths,
-    plan_in_place, restore_copy_owned, restore_in_place, swap_restore,
+    ArchivedFile, ArchivedReadRefusal, HomeBinding, InPlaceRequest, RestoreScope, discard_restore,
+    list_restores, normalize_paths, plan_in_place, preview_archived_file, restore_copy_owned,
+    restore_in_place, swap_restore,
 };
 use crate::ui::{
-    UI_PROTOCOL_VERSION, UiAction, UiEnvelope, UiRefusal, UiRequest, cached_directory,
-    cached_directory_compare, cached_snapshots, classify_error, failure, load_ui_status,
-    public_error_message, selection, success, validate_request,
+    UI_PROTOCOL_VERSION, UiAction, UiEnvelope, UiRefusal, UiRequest, archive_path,
+    cached_directory, cached_directory_compare, cached_search, cached_snapshots, cached_versions,
+    classify_error, failure, load_ui_status, public_error_message, selection, success,
+    validate_request,
 };
 
 mod auth;
@@ -44,10 +51,12 @@ pub use home::{normalize_user_copy, prepare_restore_containers, restore_target};
 pub use system::{SystemOps, Systemd};
 
 pub const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+/// Largest archived file a `preview` reads.
+pub const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
 
 /// Actions implemented by this broker, in protocol order. Both scopes accept
 /// all of them; the session scope additionally confines their parameters.
-const ACTIONS: [&str; 14] = [
+const ACTIONS: [&str; 20] = [
     "hello",
     "status",
     "snapshots",
@@ -62,6 +71,12 @@ const ACTIONS: [&str; 14] = [
     "restore_undo",
     "restore_redo",
     "restore_discard",
+    "items",
+    "item_plan",
+    "item_restore",
+    "search",
+    "versions",
+    "preview",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +149,65 @@ impl BrokerScope {
             remap: None,
             label,
         }
+    }
+
+    /// Publish paths of the archived home `from_home` into the bound home.
+    /// Only an administrator may remap; a session gets `admin_required`.
+    pub fn remapped_request(
+        &self,
+        request: InPlaceRequest,
+        from_home: Option<String>,
+    ) -> Result<InPlaceRequest> {
+        let Some(from) = from_home else {
+            return Ok(request);
+        };
+        ensure!(matches!(self, Self::Admin { .. }), UiRefusal::AdminRequired);
+        let remap = HomeRemap {
+            from,
+            to: self.home().clone(),
+        };
+        remap.validate().map_err(|_| {
+            UiRefusal::InvalidRequest("from_home must be home/NAME, var/home/NAME or root")
+        })?;
+        Ok(InPlaceRequest {
+            remap: Some(remap),
+            ..request
+        })
+    }
+
+    /// In-place request for a live-resolved item.
+    pub fn item_request(&self, item: &ResolvedItem, record_seed: Option<String>) -> InPlaceRequest {
+        InPlaceRequest {
+            item: item.recorded_id(),
+            ..self.in_place_request(
+                item.snapshot.clone(),
+                item.paths.clone(),
+                record_seed,
+                Some(item.label.clone()),
+            )
+        }
+    }
+
+    /// Item discovery and resolution for the bound home. Custom items that
+    /// cannot be read are skipped with a warning note.
+    pub fn item_context(&self) -> Result<(ItemContext, Vec<ItemNote>)> {
+        let home = self.home();
+        let context = ItemContext::new(&home.archive_prefix()?)?.with_process_owner(home.uid);
+        let custom =
+            load_custom_items(home).and_then(|items| context.clone().with_custom_items(items));
+        Ok(match custom {
+            Ok(context) => (context, Vec::new()),
+            Err(error) => {
+                tracing::warn!("ignoring unreadable custom restore items: {error:#}");
+                (
+                    context,
+                    vec![ItemNote::warning(
+                        "custom_items_unreadable",
+                        "~/.config/boxup/items.toml could not be read; custom items are hidden.",
+                    )],
+                )
+            }
+        })
     }
 }
 
@@ -232,6 +306,27 @@ impl From<&RestoreRecord> for RestoreSummary {
                 .collect(),
         }
     }
+}
+
+/// `preview` result. Text is returned only for valid UTF-8 without NUL bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preview {
+    pub snapshot: String,
+    pub snapshot_id: String,
+    pub path: String,
+    pub state: PreviewState,
+    pub size: Option<u64>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewState {
+    Text,
+    Binary,
+    Absent,
+    NotRegularFile,
+    TooLarge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,10 +460,14 @@ impl<'a> Broker<'a> {
                 snapshot,
                 path,
                 paths,
+                from_home,
             } => {
                 let paths = selection(path, paths)?;
                 self.confine_paths(&paths)?;
-                let request = self.scope.in_place_request(snapshot, paths, None, None);
+                let request = self.scope.remapped_request(
+                    self.scope.in_place_request(snapshot, paths, None, None),
+                    from_home,
+                )?;
                 backend.preflight().await.context(RestoreStep::Backend)?;
                 let plan = plan_in_place(backend, config, &request)
                     .await
@@ -381,6 +480,7 @@ impl<'a> Broker<'a> {
                 paths,
                 confirmation,
                 label,
+                from_home,
             } => {
                 ensure!(
                     confirmation.eq_ignore_ascii_case("replace"),
@@ -388,9 +488,11 @@ impl<'a> Broker<'a> {
                 );
                 let paths = selection(path, paths)?;
                 self.confine_paths(&paths)?;
-                let request =
+                let request = self.scope.remapped_request(
                     self.scope
-                        .in_place_request(snapshot, paths, Some(request_id.clone()), label);
+                        .in_place_request(snapshot, paths, Some(request_id.clone()), label),
+                    from_home,
+                )?;
                 backend.preflight().await.context(RestoreStep::Backend)?;
                 let record = restore_in_place(backend, config, &request, |_| {})
                     .await
@@ -412,17 +514,137 @@ impl<'a> Broker<'a> {
             UiAction::RestoreUndo { id } => self.change_history(&id, HistoryChange::Undo)?,
             UiAction::RestoreRedo { id } => self.change_history(&id, HistoryChange::Redo)?,
             UiAction::RestoreDiscard { id } => self.change_history(&id, HistoryChange::Discard)?,
-            // Not wired yet: the item catalog, search, version and preview
-            // workstreams implement these. Until then both scopes refuse them
-            // with a typed `unsupported_action` code, and `hello` omits them.
-            UiAction::Items { .. }
-            | UiAction::ItemPlan { .. }
-            | UiAction::ItemRestore { .. }
-            | UiAction::Search { .. }
-            | UiAction::Versions { .. }
-            | UiAction::Preview { .. } => return Err(UiRefusal::UnsupportedAction.into()),
+            UiAction::Items { snapshot } => {
+                let (context, notes) = self.scope.item_context()?;
+                let index = Index::open_read_only(&config.index.path)?;
+                let items =
+                    discover_cached(&index, &config.repository.location, &snapshot, &context)?;
+                json!({"source": "cache", "snapshot": snapshot, "items": items, "notes": notes})
+            }
+            UiAction::ItemPlan { snapshot, item } => {
+                let item = self.resolve_item(backend, &snapshot, &item).await?;
+                let request = self.scope.item_request(&item, None);
+                let plan = plan_in_place(backend, config, &request)
+                    .await
+                    .map_err(|error| at_step(error, RestoreStep::Restore))?;
+                json!({"item": item, "plan": plan})
+            }
+            UiAction::ItemRestore {
+                snapshot,
+                item,
+                confirmation,
+            } => {
+                ensure!(
+                    confirmation.eq_ignore_ascii_case("replace"),
+                    "replacement was not confirmed"
+                );
+                let item = self.resolve_item(backend, &snapshot, &item).await?;
+                ensure!(item.running_apps.is_empty(), UiRefusal::AppsRunning);
+                let request = self.scope.item_request(&item, Some(request_id.clone()));
+                let record = restore_in_place(backend, config, &request, |_| {})
+                    .await
+                    .map_err(|error| at_step(error, RestoreStep::Restore))?;
+                json!({
+                    "restore": RestoreSummary::from(&record),
+                    "post_actions": item.post_actions,
+                    "notes": item.notes,
+                })
+            }
+            UiAction::Search {
+                query,
+                all_snapshots,
+                offset,
+                limit,
+            } => {
+                let page = cached_search(
+                    &config.index.path,
+                    &config.repository.location,
+                    &query,
+                    all_snapshots,
+                    offset,
+                    limit,
+                )
+                .map_err(|error| invalid_input(error, "invalid search request"))?;
+                let mut data = serde_json::to_value(page)?;
+                data["source"] = json!("cache");
+                data
+            }
+            UiAction::Versions { path } => {
+                let path = archive_path(&path)
+                    .map_err(|_| UiRefusal::InvalidRequest("invalid archive path"))?;
+                let versions =
+                    cached_versions(&config.index.path, &config.repository.location, &path)?;
+                json!({"source": "cache", "path": path, "versions": versions})
+            }
+            UiAction::Preview { snapshot, path } => {
+                serde_json::to_value(self.preview(backend, &snapshot, &path).await?)?
+            }
         };
         success(request_id, data)
+    }
+
+    /// Resolve an item live for the bound home; every path must pass the
+    /// session confinement before any plan or restore.
+    async fn resolve_item<B: Backend + ?Sized>(
+        &self,
+        backend: &B,
+        snapshot: &str,
+        item: &str,
+    ) -> Result<ResolvedItem> {
+        let (context, _) = self.scope.item_context()?;
+        backend.preflight().await.context(RestoreStep::Backend)?;
+        let item = resolve_live(backend, self.config, snapshot, item, &context)
+            .await
+            .map_err(|error| at_step(error, RestoreStep::Restore))?;
+        self.confine_paths(&item.paths)?;
+        Ok(item)
+    }
+
+    async fn preview<B: Backend + ?Sized>(
+        &self,
+        backend: &B,
+        snapshot: &str,
+        path: &str,
+    ) -> Result<Preview> {
+        let path =
+            archive_path(path).map_err(|_| UiRefusal::InvalidRequest("invalid archive path"))?;
+        self.confine_paths(std::slice::from_ref(&path))?;
+        let required_uid = match &self.scope {
+            BrokerScope::Admin { .. } => None,
+            BrokerScope::Session { uid, .. } => Some(*uid),
+        };
+        backend.preflight().await.context(RestoreStep::Backend)?;
+        let read = preview_archived_file(
+            backend,
+            self.config,
+            snapshot,
+            &path,
+            MAX_PREVIEW_BYTES,
+            required_uid,
+        )
+        .await
+        .map_err(|error| at_step(error, RestoreStep::Restore))?;
+        let (state, text) = match read.file {
+            ArchivedFile::Absent => (PreviewState::Absent, None),
+            ArchivedFile::Refused(ArchivedReadRefusal::NotRegularFile { .. }) => {
+                (PreviewState::NotRegularFile, None)
+            }
+            ArchivedFile::Refused(ArchivedReadRefusal::TooLarge { .. }) => {
+                (PreviewState::TooLarge, None)
+            }
+            ArchivedFile::Content(content) => match String::from_utf8(content) {
+                Ok(text) if !text.contains('\0') => (PreviewState::Text, Some(text)),
+                _ => (PreviewState::Binary, None),
+            },
+        };
+        Ok(Preview {
+            snapshot: read.snapshot,
+            snapshot_id: read.snapshot_id,
+            path: read.path,
+            state,
+            size: read.size,
+            text,
+        })
     }
 
     fn require_admin(&self) -> Result<()> {
@@ -526,6 +748,16 @@ impl<'a> Broker<'a> {
             UiRefusal::AdminRequired
         );
         Ok(())
+    }
+}
+
+/// Client input errors of cache queries are reported as `invalid_request`;
+/// cache and lock failures keep their own codes.
+fn invalid_input(error: anyhow::Error, reason: &'static str) -> anyhow::Error {
+    if classify_error(&error) == "operation_failed" {
+        error.context(UiRefusal::InvalidRequest(reason))
+    } else {
+        error
     }
 }
 

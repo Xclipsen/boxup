@@ -87,6 +87,76 @@ pub async fn read_archived_files<B: Backend + ?Sized>(
     paths: &[String],
     max_bytes: u64,
 ) -> Result<Vec<ArchivedFile>> {
+    Ok(
+        read_archived(backend, config, snapshot, paths, max_bytes, None)
+            .await?
+            .files,
+    )
+}
+
+/// One archived file for display, with the live snapshot it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedPreview {
+    pub snapshot: String,
+    pub snapshot_id: String,
+    /// Normalized archive path.
+    pub path: String,
+    /// Archived size, when the entry exists.
+    pub size: Option<u64>,
+    pub file: ArchivedFile,
+}
+
+/// Read one archived file for a preview. With `required_uid`, an entry owned
+/// by another user is refused with [`super::ForeignOwner`] before extraction.
+pub async fn preview_archived_file<B: Backend + ?Sized>(
+    backend: &B,
+    config: &Config,
+    snapshot: &str,
+    path: &str,
+    max_bytes: u64,
+    required_uid: Option<u32>,
+) -> Result<ArchivedPreview> {
+    let mut read = read_archived(
+        backend,
+        config,
+        snapshot,
+        &[path.to_owned()],
+        max_bytes,
+        required_uid,
+    )
+    .await?;
+    let path = read
+        .requested
+        .pop()
+        .context("archived read lost the requested path")?;
+    let file = read
+        .files
+        .pop()
+        .context("archived read returned no result")?;
+    Ok(ArchivedPreview {
+        size: read.listed.get(&path).map(|item| item.size),
+        snapshot: read.snapshot.name,
+        snapshot_id: read.snapshot.id,
+        path,
+        file,
+    })
+}
+
+struct ArchivedRead {
+    snapshot: Snapshot,
+    requested: Vec<String>,
+    listed: BTreeMap<String, ArchiveItem>,
+    files: Vec<ArchivedFile>,
+}
+
+async fn read_archived<B: Backend + ?Sized>(
+    backend: &B,
+    config: &Config,
+    snapshot: &str,
+    paths: &[String],
+    max_bytes: u64,
+    required_uid: Option<u32>,
+) -> Result<ArchivedRead> {
     ensure!(
         (1..=MAX_ARCHIVED_READ_BYTES).contains(&max_bytes),
         "archived read limit must be between 1 and {MAX_ARCHIVED_READ_BYTES} bytes"
@@ -112,6 +182,17 @@ pub async fn read_archived_files<B: Backend + ?Sized>(
     let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Shared)?;
     let snapshot = live_snapshot(backend, snapshot).await?;
     let listed = list_selected(backend, &snapshot.name, &unique).await?;
+
+    if let Some(uid) = required_uid {
+        for path in &unique {
+            if let Some(item) = listed.get(path) {
+                ensure!(
+                    item.uid == Some(uid),
+                    super::ForeignOwner(format!("/{path}"))
+                );
+            }
+        }
+    }
 
     let mut outcomes = BTreeMap::new();
     let mut readable = Vec::new();
@@ -164,7 +245,7 @@ pub async fn read_archived_files<B: Backend + ?Sized>(
         }
     }
 
-    requested
+    let files = requested
         .iter()
         .map(|path| {
             outcomes
@@ -172,7 +253,13 @@ pub async fn read_archived_files<B: Backend + ?Sized>(
                 .cloned()
                 .context("archived read lost a requested path")
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ArchivedRead {
+        snapshot,
+        requested,
+        listed,
+        files,
+    })
 }
 
 /// Resolve `name` to exactly one live snapshot with a valid immutable ID.

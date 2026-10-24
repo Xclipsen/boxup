@@ -76,6 +76,12 @@ pub enum UiRefusal {
     UnsupportedAction,
     #[error("invalid request: {0}")]
     InvalidRequest(&'static str),
+    /// An application the item needs closed is running for the bound user.
+    #[error("close the running applications of this item first")]
+    AppsRunning,
+    /// The live snapshot does not contain the requested item.
+    #[error("the item is not in the snapshot")]
+    NotInSnapshot,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,6 +130,10 @@ pub enum UiAction {
         path: Option<String>,
         #[serde(default)]
         paths: Vec<String>,
+        /// Archived home (`home/NAME`, `var/home/NAME` or `root`) whose paths
+        /// are published into the bound home. Administrator only.
+        #[serde(default)]
+        from_home: Option<String>,
     },
     /// Replace live paths and keep the previous versions for undo.
     RestoreReplace {
@@ -135,6 +145,10 @@ pub enum UiAction {
         confirmation: String,
         #[serde(default)]
         label: Option<String>,
+        /// Archived home (`home/NAME`, `var/home/NAME` or `root`) whose paths
+        /// are published into the bound home. Administrator only.
+        #[serde(default)]
+        from_home: Option<String>,
     },
     Restores,
     RestoreUndo {
@@ -700,6 +714,12 @@ fn refusal(error: &anyhow::Error) -> Option<UiRefusal> {
     if let Some(refusal) = error.downcast_ref::<UiRefusal>() {
         return Some(*refusal);
     }
+    if error
+        .downcast_ref::<crate::items::NotInSnapshot>()
+        .is_some()
+    {
+        return Some(UiRefusal::NotInSnapshot);
+    }
     // A confined copy that meets another user's files may still be performed
     // by an administrator.
     error
@@ -712,6 +732,8 @@ pub fn classify_error(error: &anyhow::Error) -> &'static str {
         Some(UiRefusal::AdminRequired) => return "admin_required",
         Some(UiRefusal::UnsupportedAction) => return "unsupported_action",
         Some(UiRefusal::InvalidRequest(_)) => return "invalid_request",
+        Some(UiRefusal::AppsRunning) => return "apps_running",
+        Some(UiRefusal::NotInSnapshot) => return "not_in_snapshot",
         None => {}
     }
     let message = format!("{error:#}");
@@ -746,6 +768,10 @@ pub fn public_error_message(error: &anyhow::Error) -> &'static str {
         "stale_index" => "The browsing index is incomplete or stale.",
         "unsupported_version" => "The Boxup UI protocol is incompatible.",
         "confirmation_required" => "Type replace to confirm the replacement.",
+        "apps_running" => {
+            "Close the applications listed by the item plan before restoring this item."
+        }
+        "not_in_snapshot" => "The selected snapshot does not contain this item.",
         _ => "The Boxup operation failed. Inspect the host logs for details.",
     }
 }
@@ -809,6 +835,14 @@ mod tests {
         assert_eq!(classify_error(&foreign), "admin_required");
         let unsupported = anyhow::Error::new(UiRefusal::UnsupportedAction);
         assert_eq!(classify_error(&unsupported), "unsupported_action");
+        let missing = Err::<(), _>(anyhow::anyhow!("listing"))
+            .context(crate::items::NotInSnapshot("this item"))
+            .unwrap_err();
+        assert_eq!(classify_error(&missing), "not_in_snapshot");
+        assert_eq!(
+            classify_error(&anyhow::Error::new(UiRefusal::AppsRunning)),
+            "apps_running"
+        );
         let invalid = selection(None, Vec::new()).unwrap_err();
         assert_eq!(classify_error(&invalid), "invalid_request");
         assert_eq!(
