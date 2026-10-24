@@ -20,7 +20,7 @@ _boxup_completion() {
         word=${COMP_WORDS[index]}
         if [[ -z $command ]]; then
             case "$word" in
-                setup|automation|init|backup|status|ui|snapshots|ls|search|versions|restore|mount|umount|diff|prune|check|index|config|key|audit|help)
+                setup|automation|init|backup|status|ui|snapshots|ls|search|versions|restore|restores|mount|umount|diff|prune|check|index|config|key|audit|help)
                     command=$word
                     continue
                     ;;
@@ -33,7 +33,7 @@ _boxup_completion() {
 
     case "$command" in
         '')
-            COMPREPLY=( $(compgen -W '--config --browse-config --help --version setup automation init backup status ui snapshots ls search versions restore mount umount diff prune check index config key audit help' -- "$cur") )
+            COMPREPLY=( $(compgen -W '--config --browse-config --help --version setup automation init backup status ui snapshots ls search versions restore restores mount umount diff prune check index config key audit help' -- "$cur") )
             ;;
         automation)
             COMPREPLY=( $(compgen -W 'enable disable status --json --help' -- "$cur") )
@@ -65,7 +65,14 @@ _boxup_completion() {
             COMPREPLY=( $(compgen -W '--json --help' -- "$cur") )
             ;;
         restore)
-            COMPREPLY=( $(compgen -W '--to --overwrite --sudo --help' -- "$cur") )
+            COMPREPLY=( $(compgen -W '--to --in-place --yes --overwrite --sudo --help' -- "$cur") )
+            ;;
+        restores)
+            if [[ $nested == undo || $nested == redo || $nested == discard ]]; then
+                COMPREPLY=( $(compgen -W '--json --help' -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W 'undo redo discard --json --help' -- "$cur") )
+            fi
             ;;
         diff)
             COMPREPLY=( $(compgen -W '--json --help' -- "$cur") )

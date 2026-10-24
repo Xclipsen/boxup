@@ -23,6 +23,10 @@ path = "src/bin/boxup-root.rs"
 name = "boxup-remote"
 path = "src/bin/boxup-remote.rs"
 
+[[bin]]
+name = "boxup-session"
+path = "src/bin/boxup-session.rs"
+
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"

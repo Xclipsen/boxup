@@ -13,6 +13,7 @@ commands=(
   'search:search the local index'
   'versions:show cached versions of one path'
   'restore:restore selected paths'
+  'restores:list, undo, redo or discard in-place restores'
   'mount:mount a snapshot'
   'umount:unmount a snapshot'
   'diff:compare snapshots'
@@ -70,7 +71,8 @@ case $state in
         snapshots|ls) _values 'option' --json --live --help; return ;;
         search) _values 'option' --all-snapshots --json --help; return ;;
         versions) _values 'option' --json --help; return ;;
-        restore) _values 'option' --to --overwrite --sudo --help; return ;;
+        restore) _values 'option' --to --in-place --yes --overwrite --sudo --help; return ;;
+        restores) _values 'restores command' undo redo discard --json --help; return ;;
         diff) _values 'option' --json --help; return ;;
         prune) _values 'option' --dry-run --help; return ;;
         check) _values 'option' --verify-data --help; return ;;

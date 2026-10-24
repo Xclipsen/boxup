@@ -63,6 +63,21 @@ pub struct UiError {
     pub message: String,
 }
 
+/// Typed refusals with stable protocol error codes. Classification downcasts
+/// these instead of matching error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UiRefusal {
+    /// The passwordless session scope may not perform this request; the
+    /// administrator broker can.
+    #[error("this action needs administrator authentication")]
+    AdminRequired,
+    /// A known action that this broker does not implement yet.
+    #[error("this action is not supported by this Boxup broker")]
+    UnsupportedAction,
+    #[error("invalid request: {0}")]
+    InvalidRequest(&'static str),
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UiRequest {
     pub protocol: u32,
@@ -193,12 +208,16 @@ pub fn selection(path: Option<String>, paths: Vec<String>) -> Result<Vec<String>
     let selected = match (path, paths.is_empty()) {
         (Some(path), true) => vec![path],
         (None, false) => paths,
-        (None, true) => anyhow::bail!("no restore path was selected"),
-        (Some(_), false) => anyhow::bail!("use either path or paths, not both"),
+        (None, true) => {
+            return Err(UiRefusal::InvalidRequest("no restore path was selected").into());
+        }
+        (Some(_), false) => {
+            return Err(UiRefusal::InvalidRequest("use either path or paths, not both").into());
+        }
     };
     ensure!(
         selected.len() <= 1000,
-        "too many restore paths in one request"
+        UiRefusal::InvalidRequest("too many restore paths in one request")
     );
     Ok(selected)
 }
@@ -223,14 +242,14 @@ pub fn validate_request(request: &UiRequest) -> Result<()> {
     );
     ensure!(
         !request.request_id.is_empty() && request.request_id.len() <= 128,
-        "invalid request ID"
+        UiRefusal::InvalidRequest("invalid request ID")
     );
     ensure!(
         request
             .request_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
-        "invalid request ID"
+        UiRefusal::InvalidRequest("invalid request ID")
     );
     Ok(())
 }
@@ -676,7 +695,25 @@ fn classify_live(
     }
 }
 
+// anyhow's downcast also finds typed errors below added context layers.
+fn refusal(error: &anyhow::Error) -> Option<UiRefusal> {
+    if let Some(refusal) = error.downcast_ref::<UiRefusal>() {
+        return Some(*refusal);
+    }
+    // A confined copy that meets another user's files may still be performed
+    // by an administrator.
+    error
+        .downcast_ref::<crate::restore::ForeignOwner>()
+        .map(|_| UiRefusal::AdminRequired)
+}
+
 pub fn classify_error(error: &anyhow::Error) -> &'static str {
+    match refusal(error) {
+        Some(UiRefusal::AdminRequired) => return "admin_required",
+        Some(UiRefusal::UnsupportedAction) => return "unsupported_action",
+        Some(UiRefusal::InvalidRequest(_)) => return "invalid_request",
+        None => {}
+    }
     let message = format!("{error:#}");
     if error.chain().any(|cause| {
         matches!(cause.downcast_ref::<rusqlite::Error>(),
@@ -698,7 +735,12 @@ pub fn classify_error(error: &anyhow::Error) -> &'static str {
 }
 
 pub fn public_error_message(error: &anyhow::Error) -> &'static str {
+    if let Some(UiRefusal::InvalidRequest(reason)) = refusal(error) {
+        return reason;
+    }
     match classify_error(error) {
+        "admin_required" => "This action needs administrator authentication.",
+        "unsupported_action" => "This Boxup version does not support the requested action.",
         "cache_busy" => "The local index is being updated. Status will retry automatically.",
         "busy" => "Another Boxup operation is already running.",
         "stale_index" => "The browsing index is incomplete or stale.",
@@ -753,6 +795,35 @@ mod tests {
         assert_ne!(classify_error(&error), "cache_busy");
         assert_ne!(classify_error(&error), "busy");
         assert!(!public_error_message(&error).contains("locked-index"));
+    }
+
+    #[test]
+    fn refusals_are_classified_by_type_not_by_text() {
+        let typed = anyhow::Error::new(UiRefusal::AdminRequired).context("outer detail");
+        assert_eq!(classify_error(&typed), "admin_required");
+        assert_eq!(
+            public_error_message(&typed),
+            "This action needs administrator authentication."
+        );
+        let foreign = anyhow::Error::new(crate::restore::ForeignOwner("/home/b/x".into()));
+        assert_eq!(classify_error(&foreign), "admin_required");
+        let unsupported = anyhow::Error::new(UiRefusal::UnsupportedAction);
+        assert_eq!(classify_error(&unsupported), "unsupported_action");
+        let invalid = selection(None, Vec::new()).unwrap_err();
+        assert_eq!(classify_error(&invalid), "invalid_request");
+        assert_eq!(
+            public_error_message(&invalid),
+            "no restore path was selected"
+        );
+        for text in [
+            "admin_required",
+            "this action needs administrator authentication",
+        ] {
+            assert_eq!(
+                classify_error(&anyhow::anyhow!("{text}")),
+                "operation_failed"
+            );
+        }
     }
 
     #[test]

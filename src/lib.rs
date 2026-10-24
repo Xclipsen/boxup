@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod backend;
 pub mod borg;
+pub mod broker;
 pub mod config;
 pub mod doctor;
 pub mod domain;
