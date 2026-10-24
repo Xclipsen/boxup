@@ -234,15 +234,19 @@ struct FollowedLink {
 
 /// Inspect the target of an archived item link. Folders inside the home
 /// folder are added when archived; anything else only gets notes.
+/// Live checks run as root but disclose only what the bound home's owner
+/// could inspect itself (see [`visible_entry`]).
 async fn follow_link<B: Backend + ?Sized>(
     backend: &B,
     config: &Config,
     snapshot: &Snapshot,
     link: &str,
     target: &str,
-    home_prefix: &str,
+    context: &ItemContext,
     detect_repository: bool,
 ) -> Result<FollowedLink> {
+    let home_prefix = context.home_prefix();
+    let viewer = context.process_owner;
     let mut followed = FollowedLink::default();
     match classify_link(link, target, home_prefix) {
         LinkTarget::Invalid => followed.notes.push(
@@ -264,7 +268,9 @@ async fn follow_link<B: Backend + ?Sized>(
                 )
                 .at(link),
             );
-            if fs::metadata(&absolute).is_ok() {
+            // Hidden targets get neither a note nor a guess; the manifest
+            // reader discloses only public files itself.
+            if visible_entry(Path::new(&absolute), viewer) != LiveEntry::Absent {
                 followed.manifest = Some(ManifestSource::Live(format!("{absolute}/manifest.json")));
             } else {
                 followed.notes.push(
@@ -315,7 +321,7 @@ async fn follow_link<B: Backend + ?Sized>(
                     )
                     .at(link),
                 );
-                if fs::metadata(format!("/{resolved}")).is_err() {
+                if visible_entry(Path::new(&format!("/{resolved}")), viewer) == LiveEntry::Absent {
                     followed.notes.push(
                         ItemNote::warning(
                             "link_target_missing",
@@ -365,7 +371,7 @@ async fn follow_link<B: Backend + ?Sized>(
                 let install = format!("{repository}/install");
                 if listed.get(&install).is_some_and(archived_executable) {
                     let absolute = format!("/{install}");
-                    if live_executable(Path::new(&absolute)) {
+                    if live_executable(Path::new(&absolute), viewer) {
                         followed.install = Some(PostAction::RunInstallScript {
                             description: format!(
                                 "Run the install script of /{repository}. It sets up the plugins \
@@ -403,9 +409,101 @@ fn archived_executable(item: &ArchiveItem) -> bool {
             .is_some_and(|mode| mode & 0o100 != 0)
 }
 
-fn live_executable(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o100 != 0)
+fn live_executable(path: &Path, viewer: Option<u32>) -> bool {
+    matches!(
+        visible_entry(path, viewer),
+        LiveEntry::Present { regular: true, mode } if mode & 0o100 != 0
+    )
+}
+
+/// What a live lookup may disclose to the bound user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiveEntry {
+    /// Nothing exists at the path.
+    Absent,
+    /// A non-link entry exists; `mode` holds its permission bits.
+    Present { regular: bool, mode: u32 },
+    /// Behind a link, a directory the viewer may not search, or not
+    /// inspectable: existence is not disclosed.
+    Unknown,
+}
+
+/// Look up an absolute `path` without following links, on behalf of
+/// `viewer`. Every directory on the way must be a real directory that
+/// everyone may search, or that `viewer` owns and may search, like the
+/// public-only walk of [`read_public_file`]. Otherwise the result is
+/// [`LiveEntry::Unknown`], so a root broker does not reveal whether, for
+/// example, a path below `/root` exists. A link as the last component is also
+/// `Unknown`, because whether it resolves would need following it.
+pub(super) fn visible_entry(path: &Path, viewer: Option<u32>) -> LiveEntry {
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => names.push(name),
+            _ => return LiveEntry::Unknown,
+        }
+    }
+    let Some((last, parents)) = names.split_last() else {
+        return LiveEntry::Unknown;
+    };
+    if !path.is_absolute() {
+        return LiveEntry::Unknown;
+    }
+    let Ok(mut directory) = File::open("/") else {
+        return LiveEntry::Unknown;
+    };
+    for name in parents {
+        if !searchable_by(&directory, viewer) {
+            return LiveEntry::Unknown;
+        }
+        match fstatat(&directory, *name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => match SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT {
+                SFlag::S_IFDIR => {}
+                SFlag::S_IFLNK => return LiveEntry::Unknown,
+                // Below a non-directory nothing can exist.
+                _ => return LiveEntry::Absent,
+            },
+            Err(Errno::ENOENT) => return LiveEntry::Absent,
+            Err(_) => return LiveEntry::Unknown,
+        }
+        directory = match openat(
+            &directory,
+            *name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(child) => File::from(child),
+            Err(_) => return LiveEntry::Unknown,
+        };
+    }
+    if !searchable_by(&directory, viewer) {
+        return LiveEntry::Unknown;
+    }
+    match fstatat(&directory, *last, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => match SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT {
+            SFlag::S_IFLNK => LiveEntry::Unknown,
+            kind => LiveEntry::Present {
+                regular: kind == SFlag::S_IFREG,
+                mode: stat.st_mode & 0o7777,
+            },
+        },
+        Err(Errno::ENOENT | Errno::ENOTDIR) => LiveEntry::Absent,
+        Err(_) => LiveEntry::Unknown,
+    }
+}
+
+/// Whether `viewer` (or, without one, everyone) may search `directory`, from
+/// its owner and other permission bits.
+fn searchable_by(directory: &File, viewer: Option<u32>) -> bool {
+    directory.metadata().is_ok_and(|metadata| {
+        let bit = if viewer == Some(metadata.uid()) {
+            0o100
+        } else {
+            0o001
+        };
+        metadata.is_dir() && metadata.mode() & bit != 0
+    })
 }
 
 struct PluginManifest {
@@ -541,7 +639,6 @@ pub(super) async fn resolve_plugin<B: Backend + ?Sized>(
     name: &str,
     context: &ItemContext,
 ) -> Result<Resolution> {
-    let home = context.home_prefix();
     let plugin = context.home_path(&format!("{PLUGINS_DIR}/{name}"));
     check_protected(config, &plugin)?;
     let listed = list_selected(backend, &snapshot.name, std::slice::from_ref(&plugin)).await?;
@@ -559,7 +656,7 @@ pub(super) async fn resolve_plugin<B: Backend + ?Sized>(
         FileType::Symlink => {
             let target = entry.link_target.as_deref().unwrap_or_default();
             let followed =
-                follow_link(backend, config, snapshot, &plugin, target, home, true).await?;
+                follow_link(backend, config, snapshot, &plugin, target, context, true).await?;
             paths.extend(followed.include);
             notes.extend(followed.notes);
             post_actions.extend(followed.install);
@@ -713,16 +810,8 @@ pub(super) async fn resolve_theme<B: Backend + ?Sized>(
     let mut notes = Vec::new();
     if entry.kind == FileType::Symlink {
         let target = entry.link_target.as_deref().unwrap_or_default();
-        let followed = follow_link(
-            backend,
-            config,
-            snapshot,
-            &theme,
-            target,
-            context.home_prefix(),
-            false,
-        )
-        .await?;
+        let followed =
+            follow_link(backend, config, snapshot, &theme, target, context, false).await?;
         paths.extend(followed.include);
         notes.extend(followed.notes);
     }

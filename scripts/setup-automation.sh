@@ -67,8 +67,12 @@ esac
 [ -x "$boxup_root_path" ] || fail 'Required boxup-root executable is unavailable.'
 
 config="$config_dir/$profile.toml"
-validation_marker="$state_root/$profile/requires-live-validation"
-success_stamp="$state_root/$profile/last-success.json"
+state_dir="$state_root/$profile"
+validation_marker="$state_dir/requires-live-validation"
+success_stamp="$state_dir/last-success.json"
+# Records that an administrator disabled automation; the passwordless session
+# broker refuses to re-enable it while this file exists.
+disabled_marker="$state_dir/automation-disabled"
 if [ ! -f "$config" ] || [ -L "$config" ]; then
   fail 'The system profile must be a regular non-symlink file.'
 fi
@@ -87,6 +91,29 @@ if [ "$action" = enable ]; then
     fail 'Run one successful manual backup before enabling automation.'
   fi
 fi
+
+# Replace the marker atomically with a fresh root-only regular file. rename(2)
+# never follows a link at the destination; -T refuses to move into a directory.
+write_disabled_marker() {
+  if [ -L "$state_dir" ] || { [ -e "$state_dir" ] && [ ! -d "$state_dir" ]; }; then
+    return 1
+  fi
+  if [ ! -d "$state_dir" ]; then
+    mkdir -m 0700 -- "$state_dir" || return 1
+  fi
+  marker_temporary=$(mktemp "$state_dir/.automation-disabled.XXXXXX") || return 1
+  if ! chmod 0600 -- "$marker_temporary" ||
+     ! mv -fT -- "$marker_temporary" "$disabled_marker"; then
+    rm -f -- "$marker_temporary"
+    return 1
+  fi
+}
+
+remove_disabled_marker() {
+  if [ -L "$disabled_marker" ] || [ -e "$disabled_marker" ]; then
+    rm -f -- "$disabled_marker"
+  fi
+}
 
 tab=$(printf '\t')
 newline='
@@ -185,6 +212,9 @@ case "$action" in
     fi
     ;;
   disable)
+    # Record the decision first, so a session cannot re-enable automation
+    # while the timers are being stopped.
+    write_disabled_marker || fail 'Could not record that automation was disabled.'
     if ! "$systemctl_path" disable --now "$desktop_timer" >/dev/null ||
        ! "$systemctl_path" disable --now "$server_timer" >/dev/null ||
        ! "$systemctl_path" disable --now "$index_timer" >/dev/null; then
@@ -234,4 +264,10 @@ if [ "$desktop_enabled" != "$expected_desktop" ] || \
    [ "$index_active" != "$expected_index_active" ]; then
     rollback || fail 'Automation verification failed and rollback was incomplete.'
     fail 'Automation verification failed; previous timer state was restored.'
+fi
+
+# Only a verified enable lifts an administrator's disable; a failed one keeps it.
+if [ "$action" = enable ]; then
+  remove_disabled_marker || \
+    fail 'Automation was enabled, but the disabled marker could not be removed.'
 fi

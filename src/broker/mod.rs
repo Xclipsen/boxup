@@ -44,8 +44,9 @@ mod system;
 mod tests;
 
 pub use auth::{
-    SUDOERS_DIR, authorize_desktop_user, bind_session_home, desktop_user_rule, parse_pkexec_uid,
-    validate_profile_path,
+    AUTOMATION_DISABLED_MARKER, SESSION_LOCK_DIR, SUDOERS_DIR, SessionRequestLock,
+    authorize_desktop_user, bind_admin_restore_home, bind_pkexec_restore_home, bind_session_home,
+    desktop_user_rule, ensure_automation_not_disabled, parse_pkexec_uid, validate_profile_path,
 };
 pub use home::{normalize_user_copy, prepare_restore_containers, restore_target};
 pub use system::{SystemOps, Systemd};
@@ -443,9 +444,12 @@ impl<'a> Broker<'a> {
             }
             UiAction::AutomationSet { enabled } => {
                 // Disabling silently stops unattended backups, so only an
-                // administrator may do it; a session may only turn them on.
+                // administrator may do it; a session may only turn them on,
+                // and not after an administrator turned them off.
                 if !enabled {
                     self.require_admin()?;
+                } else if matches!(self.scope, BrokerScope::Session { .. }) {
+                    ensure_automation_not_disabled(&config.backup.state_dir)?;
                 }
                 self.system.set_automation(host, enabled)?;
                 json!({"enabled": enabled})
