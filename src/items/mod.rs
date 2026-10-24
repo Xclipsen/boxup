@@ -67,6 +67,11 @@ const CACHED_PAGE: usize = 1_000;
 /// Item IDs written to restore records are bounded by the journal.
 const MAX_RECORDED_ITEM_BYTES: usize = 256;
 
+/// The item ID is malformed or names no known item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid or unknown item ID")]
+pub struct InvalidItemId;
+
 /// The live snapshot does not contain the item. Clients get a typed refusal
 /// instead of a generic restore failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -618,7 +623,7 @@ pub async fn resolve_live<B: Backend + ?Sized>(
     context: &ItemContext,
 ) -> Result<ResolvedItem> {
     config.validate()?;
-    let item = parse_item_id(item_id, context)?;
+    let item = parse_item_id(item_id, context).context(InvalidItemId)?;
     let live = live_snapshot(backend, snapshot).await?;
     let mut resolution = match item {
         ItemRef::Path(path) => resolve_path(backend, config, &live, path).await?,

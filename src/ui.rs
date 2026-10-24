@@ -720,6 +720,12 @@ fn refusal(error: &anyhow::Error) -> Option<UiRefusal> {
     {
         return Some(UiRefusal::NotInSnapshot);
     }
+    if error
+        .downcast_ref::<crate::items::InvalidItemId>()
+        .is_some()
+    {
+        return Some(UiRefusal::InvalidRequest("invalid or unknown item ID"));
+    }
     // A confined copy that meets another user's files may still be performed
     // by an administrator.
     error

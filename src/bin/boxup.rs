@@ -3053,7 +3053,14 @@ async fn run_items(
             );
             let plan: PlanView = serde_json::from_value(data["plan"].clone())?;
             if plan.entries.iter().all(|entry| entry.action == "unchanged") {
-                println!("Nothing to restore: the item already matches the snapshot.");
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({"restore": null, "unchanged": true}))?
+                    );
+                } else {
+                    println!("Nothing to restore: the item already matches the snapshot.");
+                }
                 return Ok(());
             }
             confirm_replacement(yes)?;
@@ -3190,8 +3197,9 @@ fn confirm_replacement(yes: bool) -> Result<()> {
         std::io::stdin().is_terminal(),
         "in-place restore needs confirmation on a terminal; pass --yes to confirm"
     );
-    print!("Type 'replace' to replace these paths: ");
-    std::io::stdout().flush()?;
+    // The prompt goes to stderr so --json output stays parseable.
+    eprint!("Type 'replace' to replace these paths: ");
+    std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     ensure!(

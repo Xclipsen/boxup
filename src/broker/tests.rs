@@ -1050,6 +1050,34 @@ async fn items_missing_from_the_snapshot_are_typed_not_in_snapshot() {
 }
 
 #[tokio::test]
+async fn malformed_or_unknown_item_ids_are_invalid_requests() {
+    let fixture = Fixture::new();
+    let archive = FakeArchive::new();
+    for item in [
+        "unknown:x",
+        "custom:missing",
+        "app:not-an-app",
+        "omarchy:nothing",
+        "no-prefix",
+        "omarchy-plugin:../x",
+    ] {
+        for broker in [fixture.session(), fixture.admin(0)] {
+            assert_eq!(
+                error_code(
+                    &broker,
+                    &archive,
+                    json!({"action": "item_plan", "snapshot": "test-archive", "item": item}),
+                )
+                .await,
+                "invalid_request",
+                "{item}"
+            );
+        }
+    }
+    assert_eq!(extractions(&archive), 0);
+}
+
+#[tokio::test]
 async fn session_items_are_confined_to_the_callers_home() {
     let fixture = Fixture::new();
     let outside = fixture.root.join("etc/hosts");

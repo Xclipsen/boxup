@@ -453,7 +453,7 @@ below the caller's home and owned by the caller in the archive, otherwise
 
 | Code | Meaning |
 |---|---|
-| `invalid_request` | Unparseable or malformed request, invalid request or restore ID, missing or conflicting selection, invalid search, path or `from_home` input. |
+| `invalid_request` | Unparseable or malformed request, invalid request or restore ID, missing or conflicting selection, invalid search, path or `from_home` input, malformed or unknown item ID. |
 | `unsupported_version` | Unknown protocol version. |
 | `admin_required` | The session scope may not do this; the administrator broker can. Also returned when the caller is not the profile's desktop user. |
 | `unsupported_action` | Known action that this broker version does not implement; check `hello` capabilities. |
