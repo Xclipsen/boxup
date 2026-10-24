@@ -711,8 +711,25 @@ pub enum LockMode {
     Exclusive,
 }
 
+/// The repository lock of a profile's state directory.
+const LOCK_FILE: &str = "boxup.lock";
+/// Writer intent: a writer holds it exclusively while it waits for, and
+/// takes, the repository lock; new shared holders take it shared without
+/// waiting and yield while a writer waits, so restores and previews cannot
+/// starve backups.
+const INTENT_LOCK_FILE: &str = "boxup-intent.lock";
+
+/// Shared repository locks this process holds, by lock path. A nested shared
+/// acquisition belongs to an operation that already holds the lock (a
+/// rehearsal restoring through the restore engine) and must not yield to a
+/// writer that is waiting for that very operation.
+static SHARED_HOLDS: std::sync::Mutex<BTreeMap<PathBuf, usize>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
 pub struct LocalLock {
     file: File,
+    /// Lock path of a shared lock, registered in [`SHARED_HOLDS`].
+    shared: Option<PathBuf>,
 }
 
 impl LocalLock {
@@ -724,14 +741,18 @@ impl LocalLock {
         tokio::time::timeout(timeout, async {
             let mut waiting = false;
             let mut delay = std::time::Duration::from_millis(250);
+            // A waiting writer keeps its intent lock between attempts, so new
+            // shared holders cannot overtake it. Dropping this future (also on
+            // timeout) closes the descriptor and releases the intent.
+            let mut intent = None;
             loop {
-                match Self::acquire(state_dir, mode) {
+                let attempt = match mode {
+                    LockMode::Shared => Self::acquire_shared(state_dir),
+                    LockMode::Exclusive => Self::acquire_exclusive(state_dir, &mut intent),
+                };
+                match attempt {
                     Ok(lock) => return Ok(lock),
-                    Err(error)
-                        if error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
-                            cause.kind() == std::io::ErrorKind::WouldBlock
-                        }) =>
-                    {
+                    Err(error) if is_would_block(&error) => {
                         if !waiting {
                             tracing::info!("waiting for the active Boxup operation to finish");
                             waiting = true;
@@ -747,44 +768,77 @@ impl LocalLock {
         .context("timed out waiting for another Boxup operation")?
     }
 
+    /// Take the lock without waiting; fails with "another Boxup operation"
+    /// when it is held, and a shared request also fails while a writer waits.
     pub fn acquire(state_dir: &Path, mode: LockMode) -> Result<Self> {
-        create_private_dir(state_dir)?;
-        let path = state_dir.join("boxup.lock");
-        let file = match mode {
-            LockMode::Shared => OpenOptions::new().read(true).open(&path).or_else(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    OpenOptions::new()
-                        .create(true)
-                        .truncate(false)
-                        .read(true)
-                        .write(true)
-                        .open(&path)
-                } else {
-                    Err(error)
-                }
-            })?,
-            LockMode::Exclusive => OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&path)?,
-        };
-        let operation = match mode {
-            LockMode::Shared => libc::LOCK_SH,
-            LockMode::Exclusive => libc::LOCK_EX,
-        } | libc::LOCK_NB;
-        // SAFETY: flock only reads the valid open descriptor and does not retain the pointer state.
-        let result = unsafe { libc::flock(file.as_raw_fd(), operation) };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("another Boxup operation holds {}", path.display()));
+        match mode {
+            LockMode::Shared => Self::acquire_shared(state_dir),
+            LockMode::Exclusive => Self::acquire_exclusive(state_dir, &mut None),
         }
-        Ok(Self { file })
+    }
+
+    /// Writer: intent lock (kept in `intent` across polling attempts), then
+    /// the repository lock, then release the intent.
+    fn acquire_exclusive(state_dir: &Path, intent: &mut Option<File>) -> Result<Self> {
+        create_private_dir(state_dir)?;
+        if intent.is_none() {
+            let path = state_dir.join(INTENT_LOCK_FILE);
+            let file = open_lock_file(&path, true)?;
+            try_flock(&file, libc::LOCK_EX, &path)?;
+            *intent = Some(file);
+        }
+        let path = state_dir.join(LOCK_FILE);
+        let file = open_lock_file(&path, true)?;
+        try_flock(&file, libc::LOCK_EX, &path)?;
+        *intent = None;
+        Ok(Self { file, shared: None })
+    }
+
+    /// Reader: intent lock shared without waiting (refused while a writer
+    /// waits), then the repository lock shared, then release the intent.
+    fn acquire_shared(state_dir: &Path) -> Result<Self> {
+        create_private_dir(state_dir)?;
+        let path = state_dir.join(LOCK_FILE);
+        let mut holds = SHARED_HOLDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let nested = holds.get(&path).is_some_and(|count| *count > 0);
+        let intent = if nested {
+            None
+        } else {
+            let intent_path = state_dir.join(INTENT_LOCK_FILE);
+            match open_lock_file(&intent_path, false) {
+                Ok(file) => {
+                    try_flock(&file, libc::LOCK_SH, &intent_path)?;
+                    Some(file)
+                }
+                // The desktop user's cache reads may read the repository lock
+                // (ACL from setup-profile) but not the root-only intent lock.
+                // They never run Borg and hold the lock only briefly.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::PermissionDenied
+                        && !nix::unistd::Uid::effective().is_root() =>
+                {
+                    None
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to open {}", intent_path.display()));
+                }
+            }
+        };
+        let file = open_lock_file(&path, false)?;
+        try_flock(&file, libc::LOCK_SH, &path)?;
+        drop(intent);
+        *holds.entry(path.clone()).or_default() += 1;
+        Ok(Self {
+            file,
+            shared: Some(path),
+        })
     }
 
     pub fn is_held(state_dir: &Path) -> Result<bool> {
-        let path = state_dir.join("boxup.lock");
+        let path = state_dir.join(LOCK_FILE);
         let file = match OpenOptions::new().read(true).open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -810,11 +864,70 @@ impl LocalLock {
 
 impl Drop for LocalLock {
     fn drop(&mut self) {
+        if let Some(path) = &self.shared {
+            let mut holds = SHARED_HOLDS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(count) = holds.get_mut(path) {
+                *count -= 1;
+                if *count == 0 {
+                    holds.remove(path);
+                }
+            }
+        }
         // SAFETY: the descriptor remains valid until after Drop returns.
         unsafe {
             libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
     }
+}
+
+/// Open a lock file without following a final symlink. Writers create it
+/// root-only; readers open the repository lock read-only first, because the
+/// desktop user may only read it.
+fn open_lock_file(path: &Path, writer: bool) -> std::io::Result<File> {
+    let create = || {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+    };
+    if writer {
+        return create();
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                create()
+            } else {
+                Err(error)
+            }
+        })
+}
+
+/// Non-blocking `flock`. A held lock fails with `WouldBlock` and the
+/// "another Boxup operation" message that clients report as `busy`.
+fn try_flock(file: &File, operation: libc::c_int, path: &Path) -> Result<()> {
+    // SAFETY: flock only reads the valid open descriptor and does not retain the pointer state.
+    let result = unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("another Boxup operation holds {}", path.display()));
+    }
+    Ok(())
+}
+
+fn is_would_block(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1897,6 +2010,8 @@ fn curl_request(
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .args([
+            // Must come first: ignore root's .curlrc so only these options apply.
+            "-q",
             "--fail",
             "--silent",
             "--show-error",
@@ -2267,6 +2382,117 @@ mod tests {
         assert!(LocalLock::acquire(temp.path(), LockMode::Exclusive).is_err());
     }
 
+    /// A shared repository lock held by another process (a running restore).
+    fn foreign_shared_hold(state_dir: &Path) -> File {
+        let file = File::create(state_dir.join(LOCK_FILE)).unwrap();
+        // SAFETY: flock only reads the valid descriptor.
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+            0
+        );
+        file
+    }
+
+    #[tokio::test]
+    async fn shared_lock_is_refused_while_a_writer_waits() {
+        let temp = tempfile::tempdir().unwrap();
+        let reader = foreign_shared_hold(temp.path());
+        let directory = temp.path().to_owned();
+        let writer = tokio::spawn(async move {
+            LocalLock::acquire_when_available(
+                &directory,
+                LockMode::Exclusive,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+        });
+        // The writer takes its intent lock on the first attempt.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!writer.is_finished());
+
+        // New readers fail fast with the busy error instead of overtaking it.
+        let error = LocalLock::acquire(temp.path(), LockMode::Shared)
+            .err()
+            .unwrap();
+        assert!(is_would_block(&error));
+        assert_eq!(crate::ui::classify_error(&error), "busy");
+        // Waiting readers keep yielding to the writer.
+        assert!(
+            LocalLock::acquire_when_available(
+                temp.path(),
+                LockMode::Shared,
+                std::time::Duration::from_millis(300),
+            )
+            .await
+            .is_err()
+        );
+        // A second writer fails fast too; the first keeps its place.
+        assert!(LocalLock::acquire(temp.path(), LockMode::Exclusive).is_err());
+
+        // Once the running reader finishes, the waiting writer gets the lock.
+        drop(reader);
+        let writer = writer.await.unwrap().unwrap();
+        assert!(LocalLock::acquire(temp.path(), LockMode::Shared).is_err());
+        drop(writer);
+        LocalLock::acquire(temp.path(), LockMode::Shared).unwrap();
+    }
+
+    #[test]
+    fn shared_locks_coexist_without_a_waiting_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let _reader = foreign_shared_hold(temp.path());
+        let first = LocalLock::acquire(temp.path(), LockMode::Shared).unwrap();
+        let second = LocalLock::acquire(temp.path(), LockMode::Shared).unwrap();
+        // A fail-fast writer that cannot get the lock does not keep its intent.
+        assert!(LocalLock::acquire(temp.path(), LockMode::Exclusive).is_err());
+        drop((first, second));
+        LocalLock::acquire(temp.path(), LockMode::Shared).unwrap();
+        assert!(LocalLock::acquire(temp.path(), LockMode::Exclusive).is_err());
+    }
+
+    #[tokio::test]
+    async fn nested_shared_lock_does_not_yield_to_a_writer_waiting_for_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = LocalLock::acquire(temp.path(), LockMode::Shared).unwrap();
+        let directory = temp.path().to_owned();
+        let writer = tokio::spawn(async move {
+            LocalLock::acquire_when_available(
+                &directory,
+                LockMode::Exclusive,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!writer.is_finished());
+        // The operation holding `outer` may lock again and finish.
+        let inner = LocalLock::acquire(temp.path(), LockMode::Shared).unwrap();
+        drop(inner);
+        drop(outer);
+        drop(writer.await.unwrap().unwrap());
+    }
+
+    #[test]
+    fn lock_files_are_private_and_never_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        drop(LocalLock::acquire(temp.path(), LockMode::Exclusive).unwrap());
+        for name in [LOCK_FILE, INTENT_LOCK_FILE] {
+            let metadata = fs::symlink_metadata(temp.path().join(name)).unwrap();
+            assert!(metadata.is_file());
+            assert_eq!(metadata.mode() & 0o077, 0, "{name}");
+        }
+
+        for name in [LOCK_FILE, INTENT_LOCK_FILE] {
+            let state = tempfile::tempdir().unwrap();
+            let target = state.path().join("target");
+            std::os::unix::fs::symlink(&target, state.path().join(name)).unwrap();
+            for mode in [LockMode::Shared, LockMode::Exclusive] {
+                assert!(LocalLock::acquire(state.path(), mode).is_err(), "{name}");
+            }
+            assert!(!target.exists());
+        }
+    }
+
     #[test]
     fn internal_excludes_are_literal_borg_patterns() {
         let mut excludes = Vec::new();
@@ -2550,6 +2776,8 @@ mod tests {
             .get_args()
             .map(|argument| argument.to_str().unwrap().to_owned())
             .collect();
+        // curl honors -q (skip .curlrc) only as the very first argument.
+        assert_eq!(arguments[0], "-q");
         assert!(
             arguments
                 .iter()

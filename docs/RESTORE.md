@@ -49,7 +49,9 @@ administrator authentication. For an installed system profile
     home's filesystem;
   - undo, redo and discard apply only to the caller's own restores whose targets
     and kept versions are inside the home;
-  - automation may be enabled, never disabled.
+  - automation may be enabled, never disabled, and not enabled again after an
+    administrator disabled it;
+  - one request per user runs at a time; an overlapping request gets `busy`.
 - **Administrator broker** (`/usr/lib/boxup/boxup-remote`, Polkit `auth_admin`
   locally or an SSH forced command). It may restore any permitted path, keeps the
   archived owner, mode and attributes of in-place restores, may restore other

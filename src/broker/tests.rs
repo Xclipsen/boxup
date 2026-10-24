@@ -248,6 +248,135 @@ async fn sessions_may_enable_but_never_disable_automation() {
 }
 
 #[tokio::test]
+async fn sessions_may_not_re_enable_automation_an_administrator_disabled() {
+    let fixture = Fixture::new();
+    let archive = FakeArchive::new();
+    let state_dir = &fixture.config.backup.state_dir;
+    fs::create_dir_all(state_dir).unwrap();
+    let marker = state_dir.join(AUTOMATION_DISABLED_MARKER);
+    let enable = json!({"action": "automation_set", "enabled": true});
+
+    // `setup-automation disable` left its marker: the session is refused
+    // before the helper runs, whatever the marker turned out to be.
+    fs::write(&marker, "").unwrap();
+    assert_eq!(
+        error_code(&fixture.session(), &archive, enable.clone()).await,
+        "admin_required"
+    );
+    fs::remove_file(&marker).unwrap();
+    symlink(fixture.root.join("missing"), &marker).unwrap();
+    assert_eq!(
+        error_code(&fixture.session(), &archive, enable.clone()).await,
+        "admin_required"
+    );
+    assert!(fixture.system.automation.lock().unwrap().is_empty());
+
+    // An administrator may enable; the helper then removes the marker.
+    data(&fixture.admin(0), &archive, "admin-enable", enable.clone()).await;
+    fs::remove_file(&marker).unwrap();
+    // Without a marker the session may enable again.
+    data(&fixture.session(), &archive, "session-enable", enable).await;
+    assert_eq!(
+        *fixture.system.automation.lock().unwrap(),
+        [("test".to_owned(), true), ("test".to_owned(), true)]
+    );
+}
+
+#[test]
+fn automation_marker_is_inspected_without_following_links() {
+    let temp = tempfile::tempdir().unwrap();
+    ensure_automation_not_disabled(temp.path()).unwrap();
+    let marker = temp.path().join(AUTOMATION_DISABLED_MARKER);
+    fs::create_dir(&marker).unwrap();
+    let error = ensure_automation_not_disabled(temp.path()).unwrap_err();
+    assert_eq!(classify_error(&error), "admin_required");
+    // Tests do not run as root, so a regular marker has the wrong owner and
+    // is refused as well: every entry fails closed.
+    fs::remove_dir(&marker).unwrap();
+    fs::write(&marker, "").unwrap();
+    let error = ensure_automation_not_disabled(temp.path()).unwrap_err();
+    assert_eq!(classify_error(&error), "admin_required");
+}
+
+#[test]
+fn session_requests_of_one_user_never_overlap() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = nix::unistd::Uid::effective().as_raw();
+    let directory = temp.path().join("boxup-session");
+    let first = SessionRequestLock::acquire(&directory, 1000, owner).unwrap();
+    let metadata = fs::symlink_metadata(&directory).unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.mode() & 0o777, 0o700);
+    let lock = fs::symlink_metadata(directory.join("1000.lock")).unwrap();
+    assert!(lock.is_file());
+    assert_eq!(lock.mode() & 0o077, 0);
+
+    let busy = SessionRequestLock::acquire(&directory, 1000, owner).unwrap_err();
+    assert_eq!(classify_error(&busy), "busy");
+    assert_eq!(broker_error(&busy).0, "busy");
+    // Other users are independent; the lock is free again after the request.
+    let other = SessionRequestLock::acquire(&directory, 1001, owner).unwrap();
+    drop((first, other));
+    drop(SessionRequestLock::acquire(&directory, 1000, owner).unwrap());
+
+    // The directory must be private and owned by the trusted owner.
+    assert!(SessionRequestLock::acquire(&directory, 1000, owner + 1).is_err());
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(SessionRequestLock::acquire(&directory, 1000, owner).is_err());
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    // Links are never followed: neither the directory nor the lock file.
+    let linked = temp.path().join("linked");
+    symlink(&directory, &linked).unwrap();
+    assert!(SessionRequestLock::acquire(&linked, 1000, owner).is_err());
+    let target = temp.path().join("target");
+    symlink(&target, directory.join("1002.lock")).unwrap();
+    assert!(SessionRequestLock::acquire(&directory, 1002, owner).is_err());
+    assert!(!target.exists());
+}
+
+#[test]
+fn pkexec_restore_home_must_be_the_callers_passwd_home() {
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let home = root.join("alice");
+    let elsewhere = root.join("bob");
+    for directory in [&home, &elsewhere] {
+        fs::create_dir(directory).unwrap();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let uid = fs::metadata(&home).unwrap().uid();
+    let linked = root.join("linked");
+    symlink(&home, &linked).unwrap();
+
+    let bound = bind_pkexec_restore_home(&home, uid, &home).unwrap();
+    assert_eq!(bound.path, home);
+    let error = bind_pkexec_restore_home(&elsewhere, uid, &home).unwrap_err();
+    assert_eq!(classify_error(&error), "invalid_request");
+    // Neither a link to the home nor a home of another user is accepted.
+    assert!(bind_pkexec_restore_home(&linked, uid, &home).is_err());
+    assert!(bind_pkexec_restore_home(&home, uid + 1, &home).is_err());
+
+    let passwd = |expected: u32, directory: &Path| {
+        let directory = directory.to_owned();
+        move |caller: u32| Ok((caller == expected).then_some(directory))
+    };
+    let uid_text = uid.to_string();
+    let pkexec = OsStr::new(&uid_text);
+    let (bound, requested_by) =
+        bind_admin_restore_home(&home, Some(pkexec), passwd(uid, &home)).unwrap();
+    assert_eq!((bound.path, requested_by), (home.clone(), uid));
+    assert!(bind_admin_restore_home(&elsewhere, Some(pkexec), passwd(uid, &home)).is_err());
+    // Unknown callers and malformed PKEXEC_UID values are refused.
+    assert!(bind_admin_restore_home(&home, Some(pkexec), passwd(uid + 1, &home)).is_err());
+    assert!(bind_admin_restore_home(&home, Some(OsStr::new("x")), passwd(uid, &home)).is_err());
+    // An SSH forced command has no caller and keeps its fixed home.
+    let (bound, requested_by) =
+        bind_admin_restore_home(&elsewhere, None, |_| unreachable!()).unwrap();
+    assert_eq!((bound.path, requested_by), (elsewhere, 0));
+}
+
+#[tokio::test]
 async fn session_restores_refuse_paths_outside_the_home_before_borg() {
     let fixture = Fixture::new();
     let outside = fixture.root.join("etc/hosts");

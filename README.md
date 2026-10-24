@@ -400,7 +400,8 @@ boxup automation status
 
 Use `boxup automation disable` to stop unattended repository writes and
 background index reads. Both CLI commands authenticate through Polkit; the
-desktop panel may enable automation without a password but never disable it.
+desktop panel may enable automation without a password but never disable it,
+and after `boxup automation disable` only an administrator can enable it again.
 Desktop profiles use a due-based timer, suitable for machines that are not always online;
 with the friendly default, one backup becomes due every 24 hours and is started
 after the computer is next available. Server profiles use a calendar timer.
@@ -442,7 +443,9 @@ Backup and index service jobs wait for an active Boxup operation to finish.
 A queued index refresh is no longer discarded when a backup is running, and
 due-based backups recheck the schedule after acquiring exclusive access. The
 wait is bounded to 23 hours; service deadlines include time for waiting and work.
-Manual foreground backups still report a busy repository immediately.
+While a job waits, new restores, plans and previews report a busy repository
+instead of overtaking it. Manual foreground backups still report a busy
+repository immediately.
 
 ## Common Commands
 

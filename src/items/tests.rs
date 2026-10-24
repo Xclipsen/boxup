@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use super::omarchy::{LinkTarget, classify_link, read_public_file};
+use super::omarchy::{LinkTarget, LiveEntry, classify_link, read_public_file, visible_entry};
 use super::*;
 use crate::restore::test_support::{FakeArchive, FakeEntry, config, extractions, path_of};
 use crate::restore::{HomeBinding, RestoreScope, restore_in_place};
@@ -38,10 +38,12 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    /// Like the brokers, bound to the home owner.
     fn context(&self) -> ItemContext {
         ItemContext::new(&self.prefix)
             .unwrap()
             .with_proc_root(self.root.join("no-proc"))
+            .with_process_owner(fs::metadata(&self.home).unwrap().uid())
     }
 
     fn add(&mut self, relative: &str, entry: FakeEntry) {
@@ -292,6 +294,121 @@ async fn plugin_linked_outside_home_restores_only_the_link_and_warns_when_missin
             "0"
         ])
     );
+}
+
+#[tokio::test]
+async fn missing_link_targets_are_reported_only_where_the_user_could_look() {
+    let mut f = fixture();
+    let owner = fs::metadata(&f.home).unwrap().uid();
+    // A private directory standing in for /root: the test user owns it, so
+    // a context for another viewer models an unprivileged caller.
+    let private = f.root.join("private");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    f.add(
+        ".config/omarchy/plugins/outside",
+        FakeEntry::Symlink(private.join("absent-plugin").display().to_string()),
+    );
+    // Home targets that are not archived; `escape` is a live link out of
+    // the home into the private directory.
+    symlink(&private, f.home.join("escape")).unwrap();
+    f.add(
+        ".config/omarchy/plugins/escaped",
+        FakeEntry::Symlink(f.home.join("escape/absent-plugin").display().to_string()),
+    );
+    fs::create_dir(f.home.join("real")).unwrap();
+    f.add(
+        ".config/omarchy/plugins/inside",
+        FakeEntry::Symlink(f.home.join("real/absent-plugin").display().to_string()),
+    );
+
+    let other = f.context().with_process_owner(owner + 1);
+    let item = f
+        .resolve_with("omarchy-plugin:outside", &other)
+        .await
+        .unwrap();
+    assert!(codes(&item).contains(&"link_target_outside_home"));
+    assert!(!codes(&item).contains(&"link_target_missing"));
+    // The owner of the private directory may look and gets the note.
+    let item = f.resolve("omarchy-plugin:outside").await.unwrap();
+    assert!(codes(&item).contains(&"link_target_missing"));
+
+    // Root never follows the live link out of the home.
+    let item = f.resolve("omarchy-plugin:escaped").await.unwrap();
+    assert!(codes(&item).contains(&"link_target_not_archived"));
+    assert!(!codes(&item).contains(&"link_target_missing"));
+    let item = f.resolve("omarchy-plugin:inside").await.unwrap();
+    assert!(codes(&item).contains(&"link_target_not_archived"));
+    assert!(codes(&item).contains(&"link_target_missing"));
+}
+
+#[test]
+fn live_lookups_disclose_only_what_the_viewer_could_inspect() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let owner = fs::metadata(&root).unwrap().uid();
+    let private = root.join("private");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = private.join("file");
+    fs::write(&file, "x").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+    symlink(&private, root.join("link")).unwrap();
+    symlink(&file, private.join("file-link")).unwrap();
+    let me = Some(owner);
+    let other = Some(owner + 1);
+
+    assert_eq!(
+        visible_entry(&file, me),
+        LiveEntry::Present {
+            regular: true,
+            mode: 0o750
+        }
+    );
+    assert!(matches!(
+        visible_entry(&private, me),
+        LiveEntry::Present { regular: false, .. }
+    ));
+    assert_eq!(
+        visible_entry(&private.join("absent"), me),
+        LiveEntry::Absent
+    );
+    assert_eq!(
+        visible_entry(&private.join("absent/deeper"), me),
+        LiveEntry::Absent
+    );
+    assert_eq!(
+        visible_entry(&file.join("below-a-file"), me),
+        LiveEntry::Absent
+    );
+    // Another user cannot search the private directory: nothing is disclosed.
+    for path in [&file, &private.join("absent")] {
+        assert_eq!(visible_entry(path, other), LiveEntry::Unknown);
+        assert_eq!(visible_entry(path, None), LiveEntry::Unknown);
+    }
+    // Links are never followed, neither on the way nor at the end.
+    assert_eq!(
+        visible_entry(&root.join("link/file"), me),
+        LiveEntry::Unknown
+    );
+    assert_eq!(
+        visible_entry(&root.join("link/absent"), me),
+        LiveEntry::Unknown
+    );
+    assert_eq!(
+        visible_entry(&private.join("file-link"), me),
+        LiveEntry::Unknown
+    );
+    // Only absolute, normalized paths are looked up.
+    assert_eq!(
+        visible_entry(Path::new("relative/path"), me),
+        LiveEntry::Unknown
+    );
+    assert_eq!(
+        visible_entry(&private.join("../private/file"), me),
+        LiveEntry::Unknown
+    );
+    assert_eq!(visible_entry(Path::new("/"), me), LiveEntry::Unknown);
 }
 
 fn world_searchable(path: &Path) -> bool {

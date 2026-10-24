@@ -42,17 +42,21 @@ closing or reloading Quickshell does not cancel them.
    pkexec /usr/lib/boxup/boxup-remote --config /etc/boxup/HOST.toml --restore-home HOME
    ```
 
-   `HOME` is the canonical home of the desktop user. Do not escalate silently,
-   and do not retry other error codes through the administrator broker.
+   `HOME` is the canonical home of the desktop user; under pkexec the broker
+   refuses any other directory with `invalid_request`. Do not escalate
+   silently, and do not retry other error codes through the administrator
+   broker.
 3. When `pkexec` exits with 126 or 127 without a response, authentication was
    dismissed or not authorized, for example from an inactive session.
 
 Restores inside the user's own home therefore never ask for a password. System
 paths, other users' files, remapping another installation's home with
-`from_home`, and disabling automation still require administrator
-authentication. If the session broker answers `admin_required` already for
-`hello`, the user is not the profile's desktop user; use only the administrator
-broker for that host.
+`from_home`, disabling automation, and enabling it again after an administrator
+disabled it still require administrator authentication. The session broker
+serves one request per user at a time; send session requests one after another,
+because an overlapping one is answered with `busy`. If the session broker
+answers `admin_required` already for `hello`, the user is not the profile's
+desktop user; use only the administrator broker for that host.
 
 ### Capability Gating
 
@@ -191,12 +195,14 @@ The bar button remains a neutral launcher; status details appear in the panel.
 The panel contacts hosts only when opened or when the user starts an action.
 Backup and index services continue after it closes. They wait up to 23 hours for
 exclusive access with bounded backoff instead of dropping an index request while
-a backup is active. Successful backup services queue `boxup-index-due@HOST`;
-this automatic job skips already indexed backup IDs using local state. Explicit
-refresh uses `boxup-index@HOST` and always checks the repository. Persistent
-backup progress is updated every 15 seconds and on phase changes. Complete
-older cache data remains browsable; its timestamp is not live remote validation.
-Due-based backups recheck whether a backup is needed after that wait.
+a backup is active. While such a job waits, new restores, plans and previews are
+answered with `busy` instead of overtaking it. Successful backup services queue
+`boxup-index-due@HOST`; this automatic job skips already indexed backup IDs
+using local state. Explicit refresh uses `boxup-index@HOST` and always checks
+the repository. Persistent backup progress is updated every 15 seconds and on
+phase changes. Complete older cache data remains browsable; its timestamp is
+not live remote validation. Due-based backups recheck whether a backup is
+needed after that wait.
 
 Directory listings can load additional pages, including directories with more
 than 500 entries. Changing hosts ignores late responses from the previous host;

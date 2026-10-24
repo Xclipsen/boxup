@@ -27,9 +27,15 @@ root-owned, non-writable `/etc/boxup/HOST.toml` system profile.
 non-root UID, and the root-owned rule `/etc/sudoers.d/boxup-backup-HOST-UID`
 written by `setup-backup-sudo` must exist. The bound home is that user's passwd
 home, which must be a real, canonical directory owned by the user and not
-writable by group or others. `boxup-remote` binds the `--restore-home` directory
-under the same rules; with pkexec it records `PKEXEC_UID` as the requester,
-otherwise root.
+writable by group or others. It serves one request per user at a time: while
+another request of the same user runs (a root-only lock
+`/run/boxup-session/UID.lock`), it answers `busy`. `boxup-remote` binds the
+`--restore-home` directory as a real, canonical directory that is not writable by
+group or others. With pkexec, the client chose that directory, so it must also be
+the passwd home of `PKEXEC_UID` under the session rules; any other directory, or
+a malformed `PKEXEC_UID`, fails every request (`invalid_request` for another
+directory). It then records `PKEXEC_UID` as the requester. An SSH forced command
+has no `PKEXEC_UID`, keeps its fixed `--restore-home` and records root.
 
 ## Envelope
 
@@ -71,7 +77,7 @@ errno). Clients must reject responses with an unknown `protocol` major version.
 | `browse`, `search`, `versions` (cache only) | yes | yes |
 | `browse` with `compare: true` | compared below the bound restore home | compared below the caller's home |
 | `backup_start`, `index_refresh_start` | yes | yes |
-| `automation_set` `enabled: true` | yes | yes |
+| `automation_set` `enabled: true` | yes | yes, unless an administrator disabled automation: `admin_required` |
 | `automation_set` `enabled: false` | yes | `admin_required` |
 | `restore_copy`, `restore_plan`, `restore_replace` | any permitted path | paths strictly below the caller's home, otherwise `admin_required` |
 | `restore_copy` of archived files owned by another UID | yes | `admin_required` |
@@ -167,7 +173,11 @@ waiting. Response: `{"accepted": true}`.
 {"protocol": 1, "request_id": "a1", "action": "automation_set", "enabled": true}
 ```
 
-Runs the fixed automation helper. Response: `{"enabled": true}`.
+Runs the fixed automation helper. Response: `{"enabled": true}`. Disabling
+records the administrator's decision as the root-owned marker
+`/var/lib/boxup/HOST/automation-disabled`; only a successful enable removes it.
+While the marker exists, the session broker refuses `enabled: true` with
+`admin_required`, so only an administrator can turn automation back on.
 
 ### `restore_copy`
 
@@ -453,14 +463,14 @@ below the caller's home and owned by the caller in the archive, otherwise
 
 | Code | Meaning |
 |---|---|
-| `invalid_request` | Unparseable or malformed request, invalid request or restore ID, missing or conflicting selection, invalid search, path or `from_home` input, malformed or unknown item ID. |
+| `invalid_request` | Unparseable or malformed request, invalid request or restore ID, missing or conflicting selection, invalid search, path or `from_home` input, malformed or unknown item ID; also an administrator broker started through pkexec whose `--restore-home` is not the caller's home. |
 | `unsupported_version` | Unknown protocol version. |
-| `admin_required` | The session scope may not do this; the administrator broker can. Also returned when the caller is not the profile's desktop user. |
+| `admin_required` | The session scope may not do this, for example re-enabling automation that an administrator disabled; the administrator broker can. Also returned when the caller is not the profile's desktop user. |
 | `unsupported_action` | Known action that this broker version does not implement; check `hello` capabilities. |
 | `confirmation_required` | `restore_replace` or `item_restore` without the `replace` confirmation. |
 | `apps_running` | `item_restore` refused because an application listed in the item's `requires_closed` is running; close it and retry. |
 | `not_in_snapshot` | `item_plan` or `item_restore`: the snapshot does not contain the item. |
-| `busy` | Another Boxup operation holds the repository lock. |
+| `busy` | Another Boxup operation holds the repository lock, a backup or another exclusive job is waiting for it (new restores, plans and previews yield to waiting writers), or another session-broker request of the same user is still running. Retry later. |
 | `cache_busy` | The local index is temporarily locked; retry. |
 | `stale_index` | The browsing cache is incomplete, stale or for another repository. |
 | `restore_destination` | The restore container could not be prepared. |

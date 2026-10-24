@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use boxup::broker::{
-    Broker, BrokerScope, SUDOERS_DIR, Systemd, authorize_desktop_user, bind_session_home,
-    failure_response, invalid_request_response, parse_pkexec_uid, read_request,
-    validate_profile_path, write_response,
+    Broker, BrokerScope, SESSION_LOCK_DIR, SUDOERS_DIR, SessionRequestLock, Systemd,
+    authorize_desktop_user, bind_session_home, failure_response, invalid_request_response,
+    parse_pkexec_uid, read_request, validate_profile_path, write_response,
 };
 use boxup::ui::{UiEnvelope, UiRequest, validate_request};
 use boxup::{BorgBackend, Config};
@@ -70,6 +70,9 @@ async fn handle(cli: &Cli, request: UiRequest) -> Result<UiEnvelope> {
         .filter(|uid| *uid != 0)
         .context("boxup-session requires a non-root PKEXEC_UID")?;
     authorize_desktop_user(Path::new(SUDOERS_DIR), profile, uid, 0)?;
+    // One request per desktop user at a time, held until the response is
+    // ready; a concurrent request is answered with `busy`.
+    let _request_lock = SessionRequestLock::acquire(Path::new(SESSION_LOCK_DIR), uid, 0)?;
     let user = User::from_uid(Uid::from_raw(uid))?.context("the calling user does not exist")?;
     let home = bind_session_home(&user.dir, uid)?;
 

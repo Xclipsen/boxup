@@ -126,6 +126,23 @@ server="boxup-backup-server@$profile.timer"
 index="boxup-index@$profile.timer"
 mkdir -p "$boxup_state/$profile"
 : >"$boxup_state/$profile/last-success.json"
+disabled_marker="$boxup_state/$profile/automation-disabled"
+
+assert_disabled_marker() {
+  if [ ! -f "$disabled_marker" ] || [ -L "$disabled_marker" ] || \
+     [ "$(stat -c %a "$disabled_marker")" != 600 ] || \
+     [ "$(stat -c %u "$disabled_marker")" -ne "$(id -u)" ]; then
+    printf '%s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+assert_no_disabled_marker() {
+  if [ -e "$disabled_marker" ] || [ -L "$disabled_marker" ]; then
+    printf '%s\n' "$1" >&2
+    exit 1
+  fi
+}
 
 printf '%s\n' due >"$schedule_file"
 : >"$state_dir/$server"
@@ -188,7 +205,9 @@ assert_log ignored \
 : >"$active_dir/$index"
 printf '%s\n' due >"$schedule_file"
 : >"$systemctl_log"
+assert_no_disabled_marker 'Enabling automation left a disabled marker.'
 output=$(run_helper "$profile" disable)
+assert_disabled_marker 'Disabling automation did not record a root-only marker.'
 assert_output "$output" \
   "host=$profile	action=disable	backup_unit=$desktop	desktop_enabled=false	server_enabled=false	index_enabled=false"
 assert_log ignored \
@@ -254,6 +273,42 @@ unset BOXUP_TEST_FAIL_ONCE
 [ ! -e "$active_dir/$desktop" ]
 [ -e "$active_dir/$server" ]
 [ ! -e "$active_dir/$index" ]
+# Refused and failed enables keep the administrator's disable recorded.
+assert_disabled_marker 'A failed enable removed the disabled marker.'
+
+# Only a verified enable removes it.
+rm -f "$state_dir"/* "$active_dir"/* "$BOXUP_TEST_FAIL_MARKER"
+run_helper "$profile" enable >/dev/null
+assert_no_disabled_marker 'A successful enable kept the disabled marker.'
+
+# Disabling replaces a planted link instead of writing through it.
+ln -s "$work_dir/marker-target" "$disabled_marker"
+run_helper "$profile" disable >/dev/null
+assert_disabled_marker 'Disabling did not replace a symlinked marker.'
+if [ -e "$work_dir/marker-target" ] || [ -L "$work_dir/marker-target" ]; then
+  printf '%s\n' 'Disabling wrote through a symlinked marker.' >&2
+  exit 1
+fi
+
+# A marker that cannot be replaced stops the disable before any timer changes.
+rm -f "$disabled_marker"
+mkdir "$disabled_marker"
+: >"$systemctl_log"
+if run_helper "$profile" disable >/dev/null 2>&1; then
+  printf '%s\n' 'Disabling succeeded without recording its marker.' >&2
+  exit 1
+fi
+if grep -Eq '^(disable|enable|stop|start)' "$systemctl_log"; then
+  printf '%s\n' 'Timers changed although the marker could not be recorded.' >&2
+  exit 1
+fi
+rmdir "$disabled_marker"
+for leftover in "$boxup_state/$profile"/.automation-disabled.*; do
+  if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+    printf '%s\n' 'A temporary marker file was left behind.' >&2
+    exit 1
+  fi
+done
 
 printf '%s\n' due >"$schedule_file"
 chmod 0620 "$config"
