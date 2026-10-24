@@ -113,6 +113,27 @@ impl BrokerScope {
             Self::Session { .. } => RestoreScope::Session,
         }
     }
+
+    /// The only place that builds in-place engine requests, for the brokers
+    /// and for the CLI's in-process restores of user-owned profiles.
+    pub fn in_place_request(
+        &self,
+        snapshot: String,
+        paths: Vec<String>,
+        record_seed: Option<String>,
+        label: Option<String>,
+    ) -> InPlaceRequest {
+        InPlaceRequest {
+            snapshot,
+            paths,
+            scope: self.restore_scope(),
+            home: Some(self.home().clone()),
+            requested_by: self.caller(),
+            record_seed,
+            item: None,
+            label,
+        }
+    }
 }
 
 /// Where a restore failed, for the error code and the redacted journal entry.
@@ -329,7 +350,7 @@ impl<'a> Broker<'a> {
             } => {
                 let paths = selection(path, paths)?;
                 self.confine_paths(&paths)?;
-                let request = self.in_place_request(snapshot, paths, None, None);
+                let request = self.scope.in_place_request(snapshot, paths, None, None);
                 backend.preflight().await.context(RestoreStep::Backend)?;
                 let plan = plan_in_place(backend, config, &request)
                     .await
@@ -350,7 +371,8 @@ impl<'a> Broker<'a> {
                 let paths = selection(path, paths)?;
                 self.confine_paths(&paths)?;
                 let request =
-                    self.in_place_request(snapshot, paths, Some(request_id.clone()), label);
+                    self.scope
+                        .in_place_request(snapshot, paths, Some(request_id.clone()), label);
                 backend.preflight().await.context(RestoreStep::Backend)?;
                 let record = restore_in_place(backend, config, &request, |_| {})
                     .await
@@ -407,26 +429,6 @@ impl<'a> Broker<'a> {
             );
         }
         Ok(())
-    }
-
-    /// The only place that builds engine requests from broker requests.
-    fn in_place_request(
-        &self,
-        snapshot: String,
-        paths: Vec<String>,
-        record_seed: Option<String>,
-        label: Option<String>,
-    ) -> InPlaceRequest {
-        InPlaceRequest {
-            snapshot,
-            paths,
-            scope: self.scope.restore_scope(),
-            home: Some(self.scope.home().clone()),
-            requested_by: self.scope.caller(),
-            record_seed,
-            item: None,
-            label,
-        }
     }
 
     async fn restore_copy<B: Backend + ?Sized>(

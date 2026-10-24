@@ -7,18 +7,25 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use boxup::backend::Backend;
+use boxup::broker::client::{BrokerCommand, BrokerKind, failure_code};
+use boxup::broker::{BrokerScope, CopyResult, RestoreSummary, prepare_restore_containers};
 use boxup::config::BrowseConfig;
 use boxup::domain::{
     BackupPhase, BackupProgress, BackupProtocolEvent, BackupProtocolEventKind, Snapshot, utc_now,
 };
 use boxup::index::{Index, IndexStatus};
 use boxup::jobs::{DockerManager, JobRunner, LocalLock, LockMode};
-use boxup::restore::{restore, validate_mountpoint};
+use boxup::restore::journal::RecordState;
+use boxup::restore::{
+    HomeBinding, RestorePhase, RestoreScope, discard_restore, list_restores, plan_in_place,
+    restore, restore_in_place, swap_restore, validate_mountpoint,
+};
 use boxup::{BorgBackend, Config};
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 use futures::TryStreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tracing_subscriber::EnvFilter;
@@ -82,6 +89,8 @@ enum Commands {
         json: bool,
     },
     Restore(RestoreArgs),
+    /// List, undo, redo or discard in-place restores.
+    Restores(RestoresArgs),
     Mount {
         snapshot: String,
         target: PathBuf,
@@ -191,17 +200,44 @@ enum AuditCommand {
     },
 }
 
+/// Without `--to` or `--in-place`, a safe copy is published below
+/// `~/Restored/Boxup/HOST/`.
 #[derive(Args)]
 struct RestoreArgs {
     snapshot: String,
     #[arg(required = true)]
     paths: Vec<String>,
+    /// Publish into this new or empty directory instead of ~/Restored.
     #[arg(long, value_name = "PATH")]
-    to: PathBuf,
+    to: Option<PathBuf>,
+    /// Replace the original paths and keep the previous versions for undo.
+    #[arg(long, conflicts_with_all = ["to", "overwrite", "sudo"])]
+    in_place: bool,
+    /// Confirm --in-place without typing 'replace'.
+    #[arg(long, requires = "in_place")]
+    yes: bool,
     #[arg(long)]
     overwrite: bool,
     #[arg(long)]
     sudo: bool,
+}
+
+#[derive(Args)]
+struct RestoresArgs {
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Option<RestoresCommand>,
+}
+
+#[derive(Subcommand, Clone)]
+enum RestoresCommand {
+    /// Put the previous versions back.
+    Undo { id: String },
+    /// Apply an undone restore again.
+    Redo { id: String },
+    /// Delete the kept versions; the live files stay as they are.
+    Discard { id: String },
 }
 
 #[derive(Serialize)]
@@ -275,7 +311,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         if args.overwrite {
             ensure!(args.sudo, "--overwrite requires --sudo");
             ensure!(
-                args.to == Path::new("/"),
+                args.to.as_deref() == Some(Path::new("/")),
                 "--overwrite is allowed only with --to /"
             );
             ensure!(
@@ -303,7 +339,13 @@ async fn run(mut cli: Cli) -> Result<()> {
             );
         }
     }
+    let operation = restore_operation(&command)?;
     if is_system_profile_path(&cli.config) {
+        if let Some(operation) = operation {
+            let mut channel = RestoreChannel::Broker(BrokerRoute::new(&cli.config)?);
+            let hint = format!("boxup --config {}", cli.config.display());
+            return run_restore_operation(&mut channel, operation, &hint).await;
+        }
         if matches!(&command, Commands::Backup { .. }) {
             let snapshot = invoke_root_backup(&cli.config).await?;
             println!("{}", snapshot.name);
@@ -343,6 +385,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         | Commands::Audit { .. }
         | Commands::Config { .. }
         | Commands::Automation { .. }
+        | Commands::Restores(_)
         | Commands::Setup => false,
         Commands::Index {
             command: IndexCommand::Compact,
@@ -353,6 +396,24 @@ async fn run(mut cli: Cli) -> Result<()> {
     };
     if requires_live_backend {
         backend.preflight().await?;
+    }
+    if let Some(operation) = operation {
+        // A user-owned profile restores in-process, bound to the caller's home.
+        let scope = BrokerScope::Admin {
+            restore_home: HomeBinding::from_directory(&current_home()?)?,
+            requested_by: nix::unistd::Uid::effective().as_raw(),
+        };
+        let mut channel = RestoreChannel::Local {
+            config: &config,
+            backend: &backend,
+            scope,
+        };
+        let hint = if default_config_selected {
+            "boxup".to_owned()
+        } else {
+            format!("boxup --config {}", cli.config.display())
+        };
+        return run_restore_operation(&mut channel, operation, &hint).await;
     }
 
     match command {
@@ -470,16 +531,20 @@ async fn run(mut cli: Cli) -> Result<()> {
                 invoke_root_restore(&cli.config, &args).await?;
             } else {
                 ensure!(!args.sudo, "--sudo is valid only with --overwrite");
-                let plan =
-                    restore(&backend, &config, &args.snapshot, &args.paths, &args.to).await?;
+                let target = args
+                    .to
+                    .as_deref()
+                    .context("restores without --to are handled before profile dispatch")?;
+                let plan = restore(&backend, &config, &args.snapshot, &args.paths, target).await?;
                 println!(
                     "Restored {} entries ({} bytes) to {}",
                     plan.files,
                     plan.bytes,
-                    args.to.display()
+                    target.display()
                 );
             }
         }
+        Commands::Restores(_) => unreachable!("restore history is handled before dispatch"),
         Commands::Mount { snapshot, target } => {
             validate_mountpoint(&target)?;
             backend.mount(&snapshot, &target).await?;
@@ -621,6 +686,14 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
         println!("{}", snapshot.name);
         return Ok(());
     }
+    if let Some(operation) = restore_operation(&command)? {
+        let mut channel = RestoreChannel::Broker(BrokerRoute::new(&browse.system_profile)?);
+        return run_restore_operation(&mut channel, operation, "boxup").await;
+    }
+    ensure!(
+        !matches!(&command, Commands::Restore(_)),
+        "restore --to and --overwrite need an explicit --config /etc/boxup/HOST.toml; omit --to to restore into ~/Restored/Boxup/HOST"
+    );
     let status_only = matches!(&command, Commands::Status { .. } | Commands::Ui { .. });
     let lock = (!status_only)
         .then(|| LocalLock::acquire(&browse.state_dir, LockMode::Shared))
@@ -739,7 +812,7 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
         Commands::Automation { .. } => unreachable!("automation is handled before index access"),
         Commands::Setup => unreachable!("setup is handled before browse profile discovery"),
         _ => bail!(
-            "--browse-config supports only backup, automation, status, snapshots, ls, search, and index refresh"
+            "--browse-config supports only backup, automation, status, snapshots, ls, search, index refresh and compact, restore without --to, and restores"
         ),
     }
     Ok(())
@@ -1193,19 +1266,25 @@ fn expand_config_path(path: &mut PathBuf) -> Result<()> {
 }
 
 fn supports_auto_browse(command: &Commands) -> bool {
-    matches!(
-        command,
-        Commands::Backup { .. }
-            | Commands::Automation { .. }
-            | Commands::Status { .. }
-            | Commands::Ui { .. }
-            | Commands::Snapshots { .. }
-            | Commands::Ls { .. }
-            | Commands::Search { .. }
-            | Commands::Index {
-                command: IndexCommand::Refresh | IndexCommand::Compact,
-            }
-    )
+    match command {
+        // Explicit destinations and emergency overwrite keep requiring an
+        // explicit profile.
+        Commands::Restore(args) => args.to.is_none() && !args.overwrite,
+        _ => matches!(
+            command,
+            Commands::Backup { .. }
+                | Commands::Automation { .. }
+                | Commands::Status { .. }
+                | Commands::Ui { .. }
+                | Commands::Snapshots { .. }
+                | Commands::Ls { .. }
+                | Commands::Search { .. }
+                | Commands::Restores(_)
+                | Commands::Index {
+                    command: IndexCommand::Refresh | IndexCommand::Compact,
+                }
+        ),
+    }
 }
 
 fn discover_browse_config() -> Result<Option<PathBuf>> {
@@ -1582,6 +1661,492 @@ async fn invoke_root_restore(config: &Path, args: &RestoreArgs) -> Result<()> {
     Ok(())
 }
 
+/// Restore commands that run through a broker or the in-process engine,
+/// rather than into an explicit `--to` destination.
+enum RestoreOperation {
+    Copy {
+        snapshot: String,
+        paths: Vec<String>,
+    },
+    InPlace {
+        snapshot: String,
+        paths: Vec<String>,
+        yes: bool,
+    },
+    History {
+        command: Option<RestoresCommand>,
+        json: bool,
+    },
+}
+
+fn restore_operation(command: &Commands) -> Result<Option<RestoreOperation>> {
+    Ok(match command {
+        Commands::Restore(args) if args.overwrite || args.to.is_some() => None,
+        Commands::Restore(args) => {
+            ensure!(!args.sudo, "--sudo is valid only with --overwrite");
+            Some(if args.in_place {
+                RestoreOperation::InPlace {
+                    snapshot: args.snapshot.clone(),
+                    paths: args.paths.clone(),
+                    yes: args.yes,
+                }
+            } else {
+                RestoreOperation::Copy {
+                    snapshot: args.snapshot.clone(),
+                    paths: args.paths.clone(),
+                }
+            })
+        }
+        Commands::Restores(args) => Some(RestoreOperation::History {
+            command: args.command.clone(),
+            json: args.json,
+        }),
+        _ => None,
+    })
+}
+
+/// How restore operations reach the engine: in-process for a user-owned
+/// profile, or through a fixed broker for an installed system profile.
+enum RestoreChannel<'a> {
+    Local {
+        config: &'a Config,
+        backend: &'a BorgBackend,
+        scope: BrokerScope,
+    },
+    Broker(BrokerRoute),
+}
+
+/// Broker selection for an installed system profile. The passwordless
+/// session broker serves paths inside `$HOME`; other paths, and requests the
+/// session broker refuses with `admin_required`, use the administrator broker
+/// and its Polkit authentication. Root calls the administrator broker directly.
+struct BrokerRoute {
+    profile: PathBuf,
+    home: PathBuf,
+    admin: bool,
+}
+
+impl BrokerRoute {
+    fn new(profile: &Path) -> Result<Self> {
+        Ok(Self {
+            profile: profile.to_path_buf(),
+            home: current_home()?,
+            admin: nix::unistd::Uid::effective().is_root(),
+        })
+    }
+
+    fn command(&self, kind: BrokerKind) -> BrokerCommand {
+        BrokerCommand {
+            kind,
+            profile: self.profile.clone(),
+            restore_home: self.home.clone(),
+            elevate: !nix::unistd::Uid::effective().is_root(),
+        }
+    }
+
+    async fn call(&mut self, action: Value, session_allowed: bool) -> Result<Value> {
+        if !self.admin && session_allowed {
+            match self.command(BrokerKind::Session).call(action.clone()).await {
+                Err(error) if failure_code(&error) == Some("admin_required") => {
+                    eprintln!("This request needs administrator authentication.");
+                }
+                result => return result,
+            }
+        }
+        // Stay with the administrator broker for the rest of this command so a
+        // plan and its replacement are served by the same scope.
+        self.admin = true;
+        self.command(BrokerKind::Admin).call(action).await
+    }
+}
+
+/// `$HOME` in the canonical form the brokers require.
+fn current_home() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME is unavailable")?;
+    fs::canonicalize(&home).with_context(|| format!("HOME is not accessible: {}", home.display()))
+}
+
+/// Whether every selection is a normalized path strictly below `home`. This
+/// only picks a broker; the broker validates the selection again.
+fn paths_inside_home(paths: &[String], home: &Path) -> bool {
+    !paths.is_empty()
+        && paths.iter().all(|path| {
+            let archive = path.strip_prefix('/').unwrap_or(path);
+            let normal = archive
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..");
+            let target = Path::new("/").join(archive);
+            normal && target != home && target.starts_with(home)
+        })
+}
+
+/// Serialized form of `InPlacePlan`, shared by brokers and in-process plans.
+#[derive(Deserialize)]
+struct PlanView {
+    snapshot: String,
+    files: u64,
+    bytes: u64,
+    entries: Vec<PlanEntryView>,
+}
+
+#[derive(Deserialize)]
+struct PlanEntryView {
+    target: PathBuf,
+    archived: String,
+    current: String,
+    action: String,
+    files: u64,
+    bytes: u64,
+}
+
+async fn run_restore_operation(
+    channel: &mut RestoreChannel<'_>,
+    operation: RestoreOperation,
+    command_hint: &str,
+) -> Result<()> {
+    match operation {
+        RestoreOperation::Copy { snapshot, paths } => {
+            let result = restore_copy(channel, &snapshot, &paths).await?;
+            println!(
+                "Restored {} entries ({}) from {snapshot} to {}",
+                result.files,
+                human_bytes(result.bytes),
+                result.destination.display()
+            );
+        }
+        RestoreOperation::InPlace {
+            snapshot,
+            paths,
+            yes,
+        } => restore_replace(channel, &snapshot, &paths, yes, command_hint).await?,
+        RestoreOperation::History { command, json } => {
+            restore_history(channel, command, json).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn restore_copy(
+    channel: &mut RestoreChannel<'_>,
+    snapshot: &str,
+    paths: &[String],
+) -> Result<CopyResult> {
+    match channel {
+        RestoreChannel::Local {
+            config,
+            backend,
+            scope,
+        } => {
+            let container = prepare_restore_containers(scope.home(), &config.host.id)?;
+            let target = container.join(format!("restore-{}", utc_now().format("%Y%m%dT%H%M%SZ")));
+            let plan = restore(*backend, config, snapshot, paths, &target).await?;
+            Ok(CopyResult {
+                destination: target,
+                files: plan.files,
+                bytes: plan.bytes,
+                snapshot_id: plan.snapshot_id,
+            })
+        }
+        RestoreChannel::Broker(route) => {
+            let inside = paths_inside_home(paths, &route.home);
+            let data = route
+                .call(
+                    json!({"action": "restore_copy", "snapshot": snapshot, "paths": paths}),
+                    inside,
+                )
+                .await?;
+            Ok(serde_json::from_value(data)?)
+        }
+    }
+}
+
+async fn restore_replace(
+    channel: &mut RestoreChannel<'_>,
+    snapshot: &str,
+    paths: &[String],
+    yes: bool,
+    command_hint: &str,
+) -> Result<()> {
+    let plan: PlanView = match channel {
+        RestoreChannel::Local {
+            config,
+            backend,
+            scope,
+        } => {
+            let request = scope.in_place_request(snapshot.into(), paths.to_vec(), None, None);
+            serde_json::from_value(serde_json::to_value(
+                plan_in_place(*backend, config, &request).await?,
+            )?)?
+        }
+        RestoreChannel::Broker(route) => {
+            let inside = paths_inside_home(paths, &route.home);
+            let data = route
+                .call(
+                    json!({"action": "restore_plan", "snapshot": snapshot, "paths": paths}),
+                    inside,
+                )
+                .await?;
+            serde_json::from_value(data)?
+        }
+    };
+    print_plan(&plan);
+    if plan.entries.iter().all(|entry| entry.action == "unchanged") {
+        println!("Nothing to restore: the selected paths already match the snapshot.");
+        return Ok(());
+    }
+    confirm_replacement(yes)?;
+    let summary = match channel {
+        RestoreChannel::Local {
+            config,
+            backend,
+            scope,
+        } => {
+            let request = scope.in_place_request(snapshot.into(), paths.to_vec(), None, None);
+            let last = std::cell::Cell::new(None);
+            let record = restore_in_place(*backend, config, &request, |progress| {
+                if last.replace(Some(progress.phase)) != Some(progress.phase) {
+                    eprintln!("{}", restore_phase_label(progress.phase));
+                }
+            })
+            .await?;
+            RestoreSummary::from(&record)
+        }
+        RestoreChannel::Broker(route) => {
+            let inside = paths_inside_home(paths, &route.home);
+            let data = route
+                .call(
+                    json!({"action": "restore_replace", "snapshot": snapshot, "paths": paths,
+                        "confirmation": "replace"}),
+                    inside,
+                )
+                .await?;
+            serde_json::from_value(data)?
+        }
+    };
+    print_replacement(&summary, command_hint);
+    Ok(())
+}
+
+async fn restore_history(
+    channel: &mut RestoreChannel<'_>,
+    command: Option<RestoresCommand>,
+    json: bool,
+) -> Result<()> {
+    let Some(command) = command else {
+        let restores: Vec<RestoreSummary> = match channel {
+            RestoreChannel::Local { config, .. } => list_restores(config, None)?
+                .iter()
+                .map(RestoreSummary::from)
+                .collect(),
+            RestoreChannel::Broker(route) => {
+                let data = route.call(json!({"action": "restores"}), true).await?;
+                serde_json::from_value(data.get("restores").cloned().unwrap_or_default())?
+            }
+        };
+        return print_restores(&restores, json);
+    };
+    let (action, id) = match &command {
+        RestoresCommand::Undo { id } => ("restore_undo", id),
+        RestoresCommand::Redo { id } => ("restore_redo", id),
+        RestoresCommand::Discard { id } => ("restore_discard", id),
+    };
+    let summary = match channel {
+        RestoreChannel::Local { config, scope, .. } => {
+            let caller = scope.caller();
+            let home = Some(scope.home());
+            let record = match &command {
+                RestoresCommand::Undo { .. } => swap_restore(
+                    config,
+                    id,
+                    RecordState::Undone,
+                    RestoreScope::Admin,
+                    caller,
+                    home,
+                )?,
+                RestoresCommand::Redo { .. } => swap_restore(
+                    config,
+                    id,
+                    RecordState::Applied,
+                    RestoreScope::Admin,
+                    caller,
+                    home,
+                )?,
+                RestoresCommand::Discard { .. } => {
+                    discard_restore(config, id, RestoreScope::Admin, caller, home)?
+                }
+            };
+            RestoreSummary::from(&record)
+        }
+        RestoreChannel::Broker(route) => {
+            let data = route
+                .call(json!({"action": action, "id": id}), true)
+                .await?;
+            serde_json::from_value(data)?
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else if matches!(command, RestoresCommand::Discard { .. }) {
+        println!("Deleted the kept versions of restore {}.", summary.id);
+    } else {
+        println!(
+            "Restore {} is now {}.",
+            summary.id,
+            state_label(summary.state)
+        );
+        for entry in &summary.entries {
+            println!("  {}", entry.target.display());
+        }
+    }
+    Ok(())
+}
+
+fn confirm_replacement(yes: bool) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    ensure!(
+        std::io::stdin().is_terminal(),
+        "in-place restore needs confirmation on a terminal; pass --yes to confirm"
+    );
+    print!("Type 'replace' to replace these paths: ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    ensure!(
+        answer.trim().eq_ignore_ascii_case("replace"),
+        "replacement was not confirmed"
+    );
+    Ok(())
+}
+
+fn print_plan(plan: &PlanView) {
+    println!("Live plan from {}:", plan.snapshot);
+    for entry in &plan.entries {
+        let detail = match entry.action.as_str() {
+            "unchanged" => entry.archived.clone(),
+            "create" => format!(
+                "new {}; {} entries, {}",
+                entry.archived,
+                entry.files,
+                human_bytes(entry.bytes)
+            ),
+            _ => format!(
+                "{} replaces current {}; {} entries, {}",
+                entry.archived,
+                entry.current,
+                entry.files,
+                human_bytes(entry.bytes)
+            ),
+        };
+        println!(
+            "  {:<10} {}  ({detail})",
+            entry.action,
+            entry.target.display()
+        );
+    }
+    println!(
+        "Total: {} entries, {}. Current versions are kept for undo.",
+        plan.files,
+        human_bytes(plan.bytes)
+    );
+}
+
+fn print_replacement(summary: &RestoreSummary, command_hint: &str) {
+    println!("Restore {} is {}.", summary.id, state_label(summary.state));
+    for entry in &summary.entries {
+        let previous = if entry.previous == boxup::restore::journal::EntryKind::Absent {
+            "created".to_owned()
+        } else {
+            format!(
+                "previous {} kept",
+                serde_json::to_value(entry.previous)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            )
+        };
+        println!("  {}  ({previous})", entry.target.display());
+    }
+    println!(
+        "Previous versions are kept in {} ({}).",
+        summary.kept_root.display(),
+        human_bytes(summary.kept_bytes)
+    );
+    println!("Undo with: {command_hint} restores undo {}", summary.id);
+    println!(
+        "Delete the kept versions with: {command_hint} restores discard {}",
+        summary.id
+    );
+}
+
+fn print_restores(restores: &[RestoreSummary], json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(restores)?);
+        return Ok(());
+    }
+    if restores.is_empty() {
+        println!("No in-place restores recorded.");
+        return Ok(());
+    }
+    for summary in restores {
+        let target = summary
+            .entries
+            .first()
+            .map(|entry| entry.target.display().to_string())
+            .unwrap_or_default();
+        let more = summary.entries.len().saturating_sub(1);
+        let actions: Vec<&str> = [
+            (summary.can_undo, "undo"),
+            (summary.can_redo, "redo"),
+            (summary.can_discard, "discard"),
+        ]
+        .into_iter()
+        .filter_map(|(available, action)| available.then_some(action))
+        .collect();
+        println!(
+            "{}\t{}\t{}\t{}\t{}{}\tkept {}\t[{}]",
+            summary.id,
+            state_label(summary.state),
+            summary.created_at.to_rfc3339(),
+            summary.snapshot,
+            target,
+            if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            },
+            human_bytes(summary.kept_bytes),
+            actions.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn state_label(state: RecordState) -> &'static str {
+    match state {
+        RecordState::Prepared => "prepared",
+        RecordState::Publishing => "publishing",
+        RecordState::Applied => "applied",
+        RecordState::Undone => "undone",
+        RecordState::Partial => "partially applied",
+        RecordState::Failed => "failed",
+        RecordState::Discarded => "discarded",
+    }
+}
+
+fn restore_phase_label(phase: RestorePhase) -> &'static str {
+    match phase {
+        RestorePhase::Validating => "Validating against the live repository...",
+        RestorePhase::Extracting => "Extracting...",
+        RestorePhase::Verifying => "Verifying the extracted files...",
+        RestorePhase::Publishing => "Replacing the selected paths...",
+        RestorePhase::Complete => "Restore complete.",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1612,6 +2177,149 @@ mod tests {
             panic!("restore command was not parsed");
         };
         assert_eq!(args.paths, ["-literal"]);
+    }
+
+    #[test]
+    fn restore_without_destination_is_a_safe_copy_that_discovers_browse_profiles() {
+        let cli =
+            Cli::try_parse_from(["boxup", "restore", "host-archive", "/home/a/notes"]).unwrap();
+        assert!(supports_auto_browse(&cli.command));
+        let Some(RestoreOperation::Copy { snapshot, paths }) =
+            restore_operation(&cli.command).unwrap()
+        else {
+            panic!("restore without --to is not a copy");
+        };
+        assert_eq!(snapshot, "host-archive");
+        assert_eq!(paths, ["/home/a/notes"]);
+
+        let explicit =
+            Cli::try_parse_from(["boxup", "restore", "--to", "/restore", "host-archive", "p"])
+                .unwrap();
+        assert!(!supports_auto_browse(&explicit.command));
+        assert!(restore_operation(&explicit.command).unwrap().is_none());
+        let overwrite = Cli::try_parse_from([
+            "boxup",
+            "restore",
+            "host-archive",
+            "etc",
+            "--to",
+            "/",
+            "--overwrite",
+            "--sudo",
+        ])
+        .unwrap();
+        assert!(!supports_auto_browse(&overwrite.command));
+        assert!(restore_operation(&overwrite.command).unwrap().is_none());
+        let sudo =
+            Cli::try_parse_from(["boxup", "restore", "host-archive", "p", "--sudo"]).unwrap();
+        assert!(restore_operation(&sudo.command).is_err());
+    }
+
+    #[test]
+    fn in_place_restore_requires_compatible_flags() {
+        let cli = Cli::try_parse_from([
+            "boxup",
+            "restore",
+            "host-archive",
+            "/home/a/.config/hypr",
+            "--in-place",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(supports_auto_browse(&cli.command));
+        assert!(matches!(
+            restore_operation(&cli.command).unwrap(),
+            Some(RestoreOperation::InPlace { yes: true, .. })
+        ));
+        for invalid in [
+            &["boxup", "restore", "a", "p", "--yes"][..],
+            &["boxup", "restore", "a", "p", "--in-place", "--to", "/x"],
+            &["boxup", "restore", "a", "p", "--in-place", "--overwrite"],
+            &["boxup", "restore", "a", "p", "--in-place", "--sudo"],
+        ] {
+            assert!(Cli::try_parse_from(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn restore_history_commands_parse() {
+        let list = Cli::try_parse_from(["boxup", "restores"]).unwrap();
+        assert!(supports_auto_browse(&list.command));
+        assert!(matches!(
+            restore_operation(&list.command).unwrap(),
+            Some(RestoreOperation::History {
+                command: None,
+                json: false
+            })
+        ));
+        let json = Cli::try_parse_from(["boxup", "restores", "--json"]).unwrap();
+        assert!(matches!(
+            restore_operation(&json.command).unwrap(),
+            Some(RestoreOperation::History { json: true, .. })
+        ));
+        for (action, expected) in [("undo", "ID-1"), ("redo", "ID-2"), ("discard", "ID-3")] {
+            let cli =
+                Cli::try_parse_from(["boxup", "restores", action, expected, "--json"]).unwrap();
+            let Some(RestoreOperation::History {
+                command: Some(command),
+                json: true,
+            }) = restore_operation(&cli.command).unwrap()
+            else {
+                panic!("{action} was not parsed");
+            };
+            let (RestoresCommand::Undo { id }
+            | RestoresCommand::Redo { id }
+            | RestoresCommand::Discard { id }) = command;
+            assert_eq!(id, expected);
+        }
+        assert!(Cli::try_parse_from(["boxup", "restores", "undo"]).is_err());
+        assert!(Cli::try_parse_from(["boxup", "restores", "rollback", "ID"]).is_err());
+    }
+
+    #[test]
+    fn only_normalized_paths_below_home_use_the_session_broker() {
+        let home = Path::new("/home/alice");
+        let inside = [
+            "/home/alice/Documents".into(),
+            "home/alice/.config/hypr".into(),
+        ];
+        assert!(paths_inside_home(&inside, home));
+        for outside in [
+            "/home/alice",
+            "/home/alicex/notes",
+            "/home/alice/../bob",
+            "/home/alice//notes",
+            "/etc/hosts",
+        ] {
+            assert!(!paths_inside_home(&[outside.into()], home), "{outside}");
+        }
+        assert!(!paths_inside_home(
+            &["/home/alice/a".into(), "/etc/hosts".into()],
+            home
+        ));
+        assert!(!paths_inside_home(&[], home));
+    }
+
+    #[test]
+    fn plans_are_read_from_the_protocol_shape() {
+        let plan: PlanView = serde_json::from_value(json!({
+            "snapshot": "host-archive",
+            "snapshot_id": "a".repeat(64),
+            "files": 2,
+            "bytes": 10,
+            "entries": [{
+                "archive_path": "home/a/x", "target": "/home/a/x", "archived": "file",
+                "current": "file", "action": "replace", "files": 1, "bytes": 10
+            }, {
+                "archive_path": "home/a/l", "target": "/home/a/l", "archived": "symlink",
+                "current": "symlink", "action": "unchanged", "files": 1, "bytes": 0,
+                "link_target": "x"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(plan.entries[1].action, "unchanged");
+        assert_eq!(state_label(RecordState::Undone), "undone");
     }
 
     #[test]

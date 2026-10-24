@@ -12,6 +12,7 @@ commands=(
   'ls:list archive contents'
   'search:search the local index'
   'restore:restore selected paths'
+  'restores:list, undo, redo or discard in-place restores'
   'mount:mount a snapshot'
   'umount:unmount a snapshot'
   'diff:compare snapshots'
@@ -58,7 +59,8 @@ case $state in
         ui) _values 'ui command' status snapshots browse --offset --limit --help; return ;;
         snapshots|ls) _values 'option' --json --live --help; return ;;
         search) _values 'option' --all-snapshots --json --help; return ;;
-        restore) _values 'option' --to --overwrite --sudo --help; return ;;
+        restore) _values 'option' --to --in-place --yes --overwrite --sudo --help; return ;;
+        restores) _values 'restores command' undo redo discard --json --help; return ;;
         diff) _values 'option' --json --help; return ;;
         prune) _values 'option' --dry-run --help; return ;;
         check) _values 'option' --verify-data --help; return ;;
