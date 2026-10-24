@@ -528,14 +528,16 @@ fn compare_restored_file(restored_root: &Path, expected: &ArchiveItem) -> Compar
     if restored_metadata.len() != expected.size {
         return Comparison::Mismatch("restored size differs from the live archive manifest");
     }
-    let Some(archived_mtime) = expected.mtime.map(|mtime| mtime.timestamp()) else {
+    let Some(archived_mtime) = expected.mtime else {
         return Comparison::ChangedSinceBackup;
     };
     let Ok(mut live) = open_no_follow(&Path::new("/").join(&expected.path), true) else {
         return Comparison::ChangedSinceBackup;
     };
     let unchanged = |metadata: &fs::Metadata| {
-        metadata.is_file() && metadata.len() == expected.size && metadata.mtime() == archived_mtime
+        metadata.is_file()
+            && metadata.len() == expected.size
+            && mtime_matches(metadata, archived_mtime)
     };
     if !live.metadata().is_ok_and(|metadata| unchanged(&metadata)) {
         return Comparison::ChangedSinceBackup;
@@ -561,6 +563,14 @@ fn compare_restored_file(restored_root: &Path, expected: &ArchiveItem) -> Compar
 enum ReadSide {
     Restored,
     Live,
+}
+
+/// Borg lists modification times in microseconds, converted through a
+/// float, so allow a rounding difference of two microseconds. Whole seconds
+/// would treat a same-size rewrite within one second as unchanged.
+fn mtime_matches(metadata: &fs::Metadata, archived: chrono::DateTime<chrono::Utc>) -> bool {
+    let live = i128::from(metadata.mtime()) * 1_000_000 + i128::from(metadata.mtime_nsec() / 1000);
+    (live - i128::from(archived.timestamp_micros())).abs() <= 2
 }
 
 fn contents_identical(restored: &mut File, live: &mut File) -> Result<bool, ReadSide> {
@@ -778,13 +788,15 @@ mod tests {
         path.strip_prefix("/").unwrap().to_str().unwrap().to_owned()
     }
 
+    // A fractional part checks that comparisons keep sub-second precision.
+    const FRACTION_NANOS: u32 = 750_000_000;
+
     fn timestamp(seconds: i64) -> DateTime<Utc> {
-        // A fractional part checks that comparisons use whole seconds.
-        DateTime::from_timestamp(seconds, 750_000_000).unwrap()
+        DateTime::from_timestamp(seconds, FRACTION_NANOS).unwrap()
     }
 
     fn system_time(seconds: i64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap())
+        SystemTime::UNIX_EPOCH + Duration::new(u64::try_from(seconds).unwrap(), FRACTION_NANOS)
     }
 
     fn write_file(path: &Path, content: &[u8], mtime: i64) {
@@ -1207,6 +1219,34 @@ mod tests {
             "test-newest"
         );
         assert!(newest_profile_snapshot(snapshots, "missing-").is_err());
+    }
+
+    #[test]
+    fn modification_times_keep_sub_second_precision() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        fs::write(&path, "x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(system_time(MTIME))
+            .unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let archived = timestamp(MTIME);
+        assert!(mtime_matches(&metadata, archived));
+        assert!(mtime_matches(
+            &metadata,
+            archived + chrono::Duration::microseconds(1)
+        ));
+        assert!(!mtime_matches(
+            &metadata,
+            archived - chrono::Duration::milliseconds(500)
+        ));
+        assert!(!mtime_matches(
+            &metadata,
+            DateTime::from_timestamp(MTIME, 0).unwrap()
+        ));
     }
 
     #[test]

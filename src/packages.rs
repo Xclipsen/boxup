@@ -377,6 +377,11 @@ async fn query_lines(
             .take(MAX_QUERY_OUTPUT + 1)
             .read_to_end(&mut output)
             .await?;
+        // A child still writing would otherwise block until the timeout.
+        if output.len() as u64 > MAX_QUERY_OUTPUT {
+            let _ = child.kill().await;
+            anyhow::bail!("{program} returned too much output");
+        }
         let status = child.wait().await?;
         anyhow::Ok((status, output))
     };
