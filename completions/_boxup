@@ -11,6 +11,7 @@ commands=(
   'snapshots:list snapshots'
   'ls:list archive contents'
   'search:search the local index'
+  'versions:show cached versions of one path'
   'restore:restore selected paths'
   'mount:mount a snapshot'
   'umount:unmount a snapshot'
@@ -50,14 +51,25 @@ case $state in
       _values 'option' --json --running --help
       return
     fi
-    for command in ${words[2,-1]}; do
+    for command in ${words[1,-1]}; do
       case $command in
         backup) _values 'backup command' run --help; return ;;
         automation) _values 'automation command' enable disable status --json --help; return ;;
         status) _values 'option' --json --help; return ;;
-        ui) _values 'ui command' status snapshots browse --offset --limit --help; return ;;
+        ui)
+          if (( ${words[(I)browse]} )); then
+            _values 'option' --offset --limit --compare --help
+          elif (( ${words[(I)search]} )); then
+            _values 'option' --all-snapshots --offset --limit --help
+          elif (( ${words[(I)versions]} || ${words[(I)status]} || ${words[(I)snapshots]} )); then
+            _values 'option' --help
+          else
+            _values 'ui command' status snapshots browse search versions --help
+          fi
+          return ;;
         snapshots|ls) _values 'option' --json --live --help; return ;;
         search) _values 'option' --all-snapshots --json --help; return ;;
+        versions) _values 'option' --json --help; return ;;
         restore) _values 'option' --to --overwrite --sudo --help; return ;;
         diff) _values 'option' --json --help; return ;;
         prune) _values 'option' --dry-run --help; return ;;

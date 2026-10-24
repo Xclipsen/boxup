@@ -11,24 +11,29 @@ _boxup_completion() {
             COMPREPLY=( $(compgen -f -- "$cur") )
             return
             ;;
+        --offset|--limit)
+            return
+            ;;
     esac
 
     for ((index=1; index<COMP_CWORD; index++)); do
         word=${COMP_WORDS[index]}
-        case "$word" in
-            setup|automation|init|backup|status|ui|snapshots|ls|search|restore|mount|umount|diff|prune|check|index|config|key|audit|help)
-                command=$word
-                continue
-                ;;
-        esac
-        if [[ -n $command && $word != -* ]]; then
+        if [[ -z $command ]]; then
+            case "$word" in
+                setup|automation|init|backup|status|ui|snapshots|ls|search|versions|restore|mount|umount|diff|prune|check|index|config|key|audit|help)
+                    command=$word
+                    continue
+                    ;;
+            esac
+        fi
+        if [[ -n $command && -z $nested && $word != -* ]]; then
             nested=$word
         fi
     done
 
     case "$command" in
         '')
-            COMPREPLY=( $(compgen -W '--config --browse-config --help --version setup automation init backup status ui snapshots ls search restore mount umount diff prune check index config key audit help' -- "$cur") )
+            COMPREPLY=( $(compgen -W '--config --browse-config --help --version setup automation init backup status ui snapshots ls search versions restore mount umount diff prune check index config key audit help' -- "$cur") )
             ;;
         automation)
             COMPREPLY=( $(compgen -W 'enable disable status --json --help' -- "$cur") )
@@ -40,7 +45,12 @@ _boxup_completion() {
             COMPREPLY=( $(compgen -W '--json --help' -- "$cur") )
             ;;
         ui)
-            COMPREPLY=( $(compgen -W 'status snapshots browse --offset --limit --help' -- "$cur") )
+            case "$nested" in
+                browse) COMPREPLY=( $(compgen -W '--offset --limit --compare --help' -- "$cur") ) ;;
+                search) COMPREPLY=( $(compgen -W '--all-snapshots --offset --limit --help' -- "$cur") ) ;;
+                status|snapshots|versions) COMPREPLY=( $(compgen -W '--help' -- "$cur") ) ;;
+                *) COMPREPLY=( $(compgen -W 'status snapshots browse search versions --help' -- "$cur") ) ;;
+            esac
             ;;
         snapshots)
             COMPREPLY=( $(compgen -W '--json --live --help' -- "$cur") )
@@ -50,6 +60,9 @@ _boxup_completion() {
             ;;
         search)
             COMPREPLY=( $(compgen -W '--all-snapshots --json --help' -- "$cur") )
+            ;;
+        versions)
+            COMPREPLY=( $(compgen -W '--json --help' -- "$cur") )
             ;;
         restore)
             COMPREPLY=( $(compgen -W '--to --overwrite --sudo --help' -- "$cur") )
