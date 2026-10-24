@@ -225,6 +225,11 @@ anything:
 tree), `replace` (the current version is kept for undo) or `unchanged` (an
 identical symlink). `current` is `absent`, `file`, `directory` or `symlink`. The
 archived and current types may differ; the previous version is kept either way.
+A plan refuses live targets that are or contain a mount point
+(`restore_failed`) and selections that would publish more than 1000 paths. In
+the session scope every replaced live target and the directory it is published
+in must belong to the caller, and the previous versions must be able to stay in
+the home (same filesystem); otherwise the answer is `admin_required`.
 
 `from_home` (`home/NAME`, `var/home/NAME` or `root`) maps archive paths strictly
 below that archived home into the bound home, for migrating to a new system:
@@ -266,7 +271,8 @@ optional. Responds with a restore summary.
 ```
 
 `state` is `applied`, `undone`, `partial` (an interrupted publication was
-reconciled), `failed` (fully reverted), `discarded`, or the transient
+reconciled, or a failed publication could not be fully reverted; undo settles
+it), `failed` (fully reverted), `discarded`, or the transient
 `prepared`/`publishing`. `item` is the item ID of an `item_restore`. When every
 target is inside the bound home and on its filesystem, previous versions are
 kept below `HOME/Restored/Boxup/HOST/before-ID`, owned by the home owner.
@@ -294,6 +300,14 @@ Undo swaps the previous versions back; redo applies the restore again; discard
 deletes the kept versions and leaves the live files unchanged. Each responds
 with the updated summary. Use `can_undo`, `can_redo` and `can_discard` to offer
 only valid changes.
+
+Restores that touch the same path, or a path inside another one, are undone
+and redone newest first: while a newer overlapping restore is applied, undo or
+redo of an older one is refused with `restore_history` ("undo the newer restore
+ID first"). Undo and redo are also refused when a kept version was deleted,
+except for paths the restore created. In the session scope, undo, redo and
+discard answer `admin_required` when a kept or live directory involved belongs
+to another user; discard never deletes inside such a directory.
 
 ### `items`
 
@@ -467,12 +481,12 @@ below the caller's home and owned by the caller in the archive, otherwise
 |---|---|
 | `invalid_request` | Unparseable or malformed request, invalid request or restore ID, missing or conflicting selection, invalid search, path or `from_home` input, malformed or unknown item ID; also an administrator broker started through pkexec whose `--restore-home` is not the caller's home. |
 | `unsupported_version` | Unknown protocol version. |
-| `admin_required` | The session scope may not do this, for example re-enabling automation that an administrator disabled; the administrator broker can. Also returned when the caller is not the profile's desktop user. |
+| `admin_required` | The session scope may not do this, for example re-enabling automation that an administrator disabled, replacing a path whose live target or parent directory belongs to another user, or keeping previous versions outside the home; the administrator broker can. Also returned when the caller is not the profile's desktop user. |
 | `unsupported_action` | Known action that this broker version does not implement; check `hello` capabilities. |
 | `confirmation_required` | `restore_replace` or `item_restore` without the `replace` confirmation. |
 | `apps_running` | `item_restore` refused because an application listed in the item's `requires_closed` is running; close it and retry. |
 | `not_in_snapshot` | `item_plan` or `item_restore`: the snapshot does not contain the item. |
-| `busy` | Another Boxup operation holds the repository lock, a backup or another exclusive job is waiting for it (new restores, plans and previews yield to waiting writers), or another restore, plan, preview or history change of the same user is still running in the session broker. Retry later. |
+| `busy` | Another Boxup operation holds the repository lock, a backup or another exclusive job is waiting for it (new restores, plans and previews yield to waiting writers), another restore, plan, preview or history change of the same user is still running in the session broker, or the restore journal stays locked for more than about 5 seconds (for example while another restore extracts). Retry later. |
 | `cache_busy` | The local index is temporarily locked; retry. |
 | `stale_index` | The browsing cache is incomplete, stale or for another repository. |
 | `restore_destination` | The restore container could not be prepared. |
