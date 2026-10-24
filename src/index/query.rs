@@ -25,7 +25,8 @@ pub const MAX_PAGE_LIMIT: usize = 500;
 pub const MAX_PAGE_OFFSET: usize = 1_000_000;
 /// Search totals are counted at least up to this bound, then reported as capped.
 pub const SEARCH_COUNT_LIMIT: usize = 10_000;
-const MAX_QUERY_BYTES: usize = 1024;
+/// Longest search query, in bytes after trimming.
+pub const MAX_QUERY_BYTES: usize = 1024;
 
 /// One page of cached search results.
 #[derive(Debug, Clone, serde::Serialize)]

@@ -346,7 +346,14 @@ struct RestoreArgs {
     yes: bool,
     /// Publish paths of this archived home (home/NAME, var/home/NAME or root)
     /// into your home; administrator only.
-    #[arg(long, value_name = "ARCHIVED_HOME", requires = "in_place")]
+    // clap treats `requires` as met when the required flag conflicts with a
+    // present one, so the conflicts are repeated here.
+    #[arg(
+        long,
+        value_name = "ARCHIVED_HOME",
+        requires = "in_place",
+        conflicts_with_all = ["to", "overwrite", "sudo"]
+    )]
     from_home: Option<String>,
     #[arg(long)]
     overwrite: bool,
@@ -3813,5 +3820,281 @@ mod tests {
         let path = temp.path().join("index.sqlite3");
         fs::write(&path, "not sqlite").unwrap();
         assert!(!cached_index_is_usable(&path, "/repository", INDEX_MAX_AGE));
+    }
+
+    fn items_command(arguments: &[&str]) -> ItemsCommand {
+        let cli = Cli::try_parse_from(arguments).unwrap();
+        assert!(supports_auto_browse(&cli.command), "{arguments:?}");
+        assert!(delegated_operation(&cli.command).is_none(), "{arguments:?}");
+        let Some(RestoreOperation::Items(command)) = restore_operation(&cli.command).unwrap()
+        else {
+            panic!("{arguments:?} is not an item operation");
+        };
+        command
+    }
+
+    #[test]
+    fn items_commands_parse_into_item_operations() {
+        assert!(matches!(
+            items_command(&["boxup", "items", "list"]),
+            ItemsCommand::List {
+                snapshot: None,
+                json: false
+            }
+        ));
+        let ItemsCommand::List { snapshot, json } =
+            items_command(&["boxup", "items", "list", "host-archive", "--json"])
+        else {
+            panic!("items list was not parsed");
+        };
+        assert_eq!(snapshot.as_deref(), Some("host-archive"));
+        assert!(json);
+
+        let ItemsCommand::Plan {
+            snapshot,
+            item,
+            json,
+        } = items_command(&[
+            "boxup",
+            "items",
+            "plan",
+            "host-archive",
+            "omarchy-plugin:la.clock",
+        ])
+        else {
+            panic!("items plan was not parsed");
+        };
+        assert_eq!(
+            (snapshot.as_str(), item.as_str(), json),
+            ("host-archive", "omarchy-plugin:la.clock", false)
+        );
+
+        let ItemsCommand::Restore {
+            snapshot,
+            item,
+            yes,
+            json,
+        } = items_command(&[
+            "boxup",
+            "items",
+            "restore",
+            "host-archive",
+            "app:git",
+            "--yes",
+        ])
+        else {
+            panic!("items restore was not parsed");
+        };
+        assert_eq!(
+            (snapshot.as_str(), item.as_str(), yes, json),
+            ("host-archive", "app:git", true, false)
+        );
+        assert!(matches!(
+            items_command(&["boxup", "items", "restore", "s", "custom:x", "--json"]),
+            ItemsCommand::Restore {
+                yes: false,
+                json: true,
+                ..
+            }
+        ));
+
+        for invalid in [
+            &["boxup", "items"][..],
+            &["boxup", "items", "list", "a", "b"],
+            &["boxup", "items", "plan", "host-archive"],
+            &["boxup", "items", "restore", "host-archive"],
+            &["boxup", "items", "restore", "s", "app:git", "--to", "/x"],
+            &["boxup", "items", "restore", "s", "app:git", "--in-place"],
+            &["boxup", "items", "undo", "s", "app:git"],
+        ] {
+            assert!(Cli::try_parse_from(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn ui_items_is_a_cache_only_ui_command() {
+        let cli = Cli::try_parse_from(["boxup", "ui", "items", "host-archive"]).unwrap();
+        assert!(supports_auto_browse(&cli.command));
+        assert!(delegated_operation(&cli.command).is_none());
+        assert!(restore_operation(&cli.command).unwrap().is_none());
+        assert!(matches!(
+            cli.command,
+            Commands::Ui {
+                command: UiCommand::Items { ref snapshot }
+            } if snapshot == "host-archive"
+        ));
+        assert!(Cli::try_parse_from(["boxup", "ui", "items"]).is_err());
+    }
+
+    #[test]
+    fn from_home_is_an_in_place_restore_option() {
+        let cli = Cli::try_parse_from([
+            "boxup",
+            "restore",
+            "host-archive",
+            "home/old/.config/hypr",
+            "--in-place",
+            "--from-home",
+            "home/old",
+        ])
+        .unwrap();
+        assert!(supports_auto_browse(&cli.command));
+        let Some(RestoreOperation::InPlace {
+            snapshot,
+            paths,
+            yes,
+            from_home,
+        }) = restore_operation(&cli.command).unwrap()
+        else {
+            panic!("--from-home was not an in-place restore");
+        };
+        assert_eq!(snapshot, "host-archive");
+        assert_eq!(paths, ["home/old/.config/hypr"]);
+        assert!(!yes);
+        assert_eq!(from_home.as_deref(), Some("home/old"));
+
+        let plain =
+            Cli::try_parse_from(["boxup", "restore", "host-archive", "p", "--in-place"]).unwrap();
+        assert!(matches!(
+            restore_operation(&plain.command).unwrap(),
+            Some(RestoreOperation::InPlace {
+                from_home: None,
+                ..
+            })
+        ));
+        for invalid in [
+            &["boxup", "restore", "a", "p", "--from-home", "home/old"][..],
+            &[
+                "boxup",
+                "restore",
+                "a",
+                "p",
+                "--from-home",
+                "home/old",
+                "--yes",
+            ],
+            // Never silently ignored by a copy into --to or a root overwrite.
+            &[
+                "boxup",
+                "restore",
+                "a",
+                "p",
+                "--to",
+                "/x",
+                "--from-home",
+                "home/old",
+            ],
+            &[
+                "boxup",
+                "restore",
+                "a",
+                "p",
+                "--to",
+                "/",
+                "--overwrite",
+                "--sudo",
+                "--from-home",
+                "home/old",
+            ],
+            &["boxup", "restore", "a", "p", "--in-place", "--from-home"],
+        ] {
+            assert!(Cli::try_parse_from(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn only_allowlisted_follow_up_actions_may_run() {
+        let home = Path::new("/home/alice");
+        let argv = |parts: &[&str]| -> Vec<String> {
+            parts.iter().map(|part| (*part).to_owned()).collect()
+        };
+        for (kind, command) in [
+            (
+                "omarchy_plugin_rescan",
+                argv(&["omarchy-shell", "shell", "rescanPlugins"]),
+            ),
+            (
+                "omarchy_plugin_enable",
+                argv(&[
+                    "omarchy", "plugin", "enable", "la.clock", "right", "--index", "2",
+                ]),
+            ),
+            (
+                "omarchy_theme_set",
+                argv(&["omarchy", "theme", "set", "fuji"]),
+            ),
+            ("hyprland_reload", argv(&["hyprctl", "reload"])),
+            (
+                "run_install_script",
+                argv(&["/home/alice/workspace/omarchy-plugins/install"]),
+            ),
+            ("run_install_script", argv(&["/home/alice/install"])),
+        ] {
+            assert!(
+                post_action_allowed(kind, &command, Some(home)),
+                "{kind} {command:?}"
+            );
+        }
+
+        for (kind, command) in [
+            // Each type allows exactly its own program, by bare name.
+            ("omarchy_plugin_rescan", argv(&["omarchy", "shell"])),
+            (
+                "omarchy_plugin_rescan",
+                argv(&["/usr/bin/omarchy-shell", "shell", "rescanPlugins"]),
+            ),
+            ("omarchy_plugin_enable", argv(&["omarchy-shell", "plugin"])),
+            ("omarchy_plugin_enable", argv(&["sh", "-c", "omarchy"])),
+            ("omarchy_theme_set", argv(&["hyprctl", "reload"])),
+            ("hyprland_reload", argv(&["omarchy", "reload"])),
+            ("hyprland_reload", argv(&["bash"])),
+            // Install scripts: absolute, no `..`, inside the home, named
+            // install, and without arguments.
+            ("run_install_script", argv(&["install"])),
+            ("run_install_script", argv(&["./install"])),
+            ("run_install_script", argv(&["workspace/install"])),
+            ("run_install_script", argv(&["/home/alice/../bob/install"])),
+            (
+                "run_install_script",
+                argv(&["/home/alice/workspace/../../bob/install"]),
+            ),
+            (
+                "run_install_script",
+                argv(&["/home/alice/workspace/../install"]),
+            ),
+            ("run_install_script", argv(&["/home/bob/install"])),
+            ("run_install_script", argv(&["/home/alicex/install"])),
+            ("run_install_script", argv(&["/usr/local/bin/install"])),
+            ("run_install_script", argv(&["/home/alice/workspace/setup"])),
+            ("run_install_script", argv(&["/home/alice/install.sh"])),
+            (
+                "run_install_script",
+                argv(&["/home/alice/workspace/install", "--force"]),
+            ),
+            ("run_install_script", argv(&["omarchy"])),
+            // Unknown types, hints and empty command lines.
+            ("hint", argv(&["hyprctl", "reload"])),
+            ("shell", argv(&["omarchy"])),
+            ("", argv(&["omarchy"])),
+            ("OMARCHY_THEME_SET", argv(&["omarchy", "theme", "set", "x"])),
+            ("hyprland_reload", Vec::new()),
+            ("run_install_script", Vec::new()),
+        ] {
+            assert!(
+                !post_action_allowed(kind, &command, Some(home)),
+                "{kind} {command:?}"
+            );
+        }
+        // Without a known home no install script runs.
+        assert!(!post_action_allowed(
+            "run_install_script",
+            &argv(&["/home/alice/workspace/install"]),
+            None
+        ));
+        assert!(post_action_allowed(
+            "hyprland_reload",
+            &argv(&["hyprctl", "reload"]),
+            None
+        ));
     }
 }

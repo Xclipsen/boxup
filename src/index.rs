@@ -18,7 +18,9 @@ use crate::domain::{
 mod query;
 mod storage;
 
-pub use query::{MAX_PAGE_LIMIT, MAX_PAGE_OFFSET, PathVersion, SEARCH_COUNT_LIMIT, SearchPage};
+pub use query::{
+    MAX_PAGE_LIMIT, MAX_PAGE_OFFSET, MAX_QUERY_BYTES, PathVersion, SEARCH_COUNT_LIMIT, SearchPage,
+};
 pub use storage::CompactionStats;
 
 pub const INDEX_SCHEMA_VERSION: u32 = 5;

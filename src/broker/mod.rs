@@ -340,6 +340,9 @@ pub struct Broker<'a> {
     config: &'a Config,
     scope: BrokerScope,
     system: &'a dyn SystemOps,
+    /// Fake proc tree for running-application checks in tests.
+    #[cfg(test)]
+    proc_root: Option<PathBuf>,
 }
 
 impl<'a> Broker<'a> {
@@ -348,6 +351,8 @@ impl<'a> Broker<'a> {
             config,
             scope,
             system,
+            #[cfg(test)]
+            proc_root: None,
         }
     }
 
@@ -556,6 +561,7 @@ impl<'a> Broker<'a> {
                 offset,
                 limit,
             } => {
+                validate_search(&query, offset, limit)?;
                 let page = cached_search(
                     &config.index.path,
                     &config.repository.location,
@@ -563,8 +569,7 @@ impl<'a> Broker<'a> {
                     all_snapshots,
                     offset,
                     limit,
-                )
-                .map_err(|error| invalid_input(error, "invalid search request"))?;
+                )?;
                 let mut data = serde_json::to_value(page)?;
                 data["source"] = json!("cache");
                 data
@@ -592,6 +597,11 @@ impl<'a> Broker<'a> {
         item: &str,
     ) -> Result<ResolvedItem> {
         let (context, _) = self.scope.item_context()?;
+        #[cfg(test)]
+        let context = match &self.proc_root {
+            Some(root) => context.with_proc_root(root),
+            None => context,
+        };
         backend.preflight().await.context(RestoreStep::Backend)?;
         let item = resolve_live(backend, self.config, snapshot, item, &context)
             .await
@@ -751,14 +761,28 @@ impl<'a> Broker<'a> {
     }
 }
 
-/// Client input errors of cache queries are reported as `invalid_request`;
-/// cache and lock failures keep their own codes.
-fn invalid_input(error: anyhow::Error, reason: &'static str) -> anyhow::Error {
-    if classify_error(&error) == "operation_failed" {
-        error.context(UiRefusal::InvalidRequest(reason))
-    } else {
-        error
-    }
+/// Client input of a cached search. It is checked before the cache is opened,
+/// so invalid input is `invalid_request` while cache and lock failures keep
+/// their own codes.
+fn validate_search(query: &str, offset: usize, limit: usize) -> Result<()> {
+    let query = query.trim();
+    ensure!(
+        !query.is_empty(),
+        UiRefusal::InvalidRequest("search query cannot be empty")
+    );
+    ensure!(
+        query.len() <= crate::index::MAX_QUERY_BYTES && !query.contains('\0'),
+        UiRefusal::InvalidRequest("search query is too long or contains a NUL character")
+    );
+    ensure!(
+        (1..=crate::index::MAX_PAGE_LIMIT).contains(&limit),
+        UiRefusal::InvalidRequest("search limit must be between 1 and 500")
+    );
+    ensure!(
+        offset <= crate::index::MAX_PAGE_OFFSET,
+        UiRefusal::InvalidRequest("search offset is too large")
+    );
+    Ok(())
 }
 
 /// Attach `step` unless a more specific step was already recorded inside.

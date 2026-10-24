@@ -806,3 +806,852 @@ fn profiles_must_be_installed_system_profiles() {
     // Refused before touching the filesystem.
     assert!(validate_profile_path(Path::new("/etc/boxup/../boxup/desktop.toml")).is_err());
 }
+
+impl Fixture {
+    /// Build a fresh browse index of `archive` for the fake repository.
+    async fn index(&mut self, archive: &FakeArchive) {
+        self.config.repository.location = "/test".into();
+        Index::open(&self.config.index.path)
+            .unwrap()
+            .refresh(archive)
+            .await
+            .unwrap();
+    }
+
+    /// Archive path of `relative` below the bound home.
+    fn archived(&self, relative: &str) -> String {
+        path_of(&self.home.path.join(relative))
+    }
+
+    fn custom_items(&self, text: &str) {
+        let file = self.home.path.join(crate::items::CUSTOM_ITEMS_FILE);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+}
+
+/// Scan `proc_root` instead of `/proc` for running applications.
+fn with_proc_root<'a>(mut broker: Broker<'a>, proc_root: &Path) -> Broker<'a> {
+    broker.proc_root = Some(proc_root.to_owned());
+    broker
+}
+
+fn find<'a>(items: &'a Value, id: &str) -> Option<&'a Value> {
+    items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id)
+}
+
+fn kinds(actions: &Value) -> Vec<&str> {
+    actions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|action| action["type"].as_str().unwrap())
+        .collect()
+}
+
+fn add_plugin(fixture: &Fixture, archive: &mut FakeArchive) {
+    let home = &fixture.home.path;
+    archive.add(
+        &home.join(".config/omarchy/plugins/acme.weather/manifest.json"),
+        FakeEntry::File(br#"{"id": "acme.weather", "name": "Weather"}"#.to_vec()),
+    );
+    archive.add(
+        &home.join(".config/omarchy/plugins/acme.weather/Widget.qml"),
+        FakeEntry::File(b"Item {}".to_vec()),
+    );
+    archive.add(
+        &home.join(".config/omarchy/shell.json"),
+        FakeEntry::File(br#"{"bar": {"layout": {"right": [{"id": "acme.weather"}]}}}"#.to_vec()),
+    );
+}
+
+#[tokio::test]
+async fn items_lists_cached_suggestions_and_flags_unreadable_custom_items() {
+    let mut fixture = Fixture::new();
+    let mut archive = FakeArchive::new();
+    add_plugin(&fixture, &mut archive);
+    let home = fixture.home.path.clone();
+    archive.add(
+        &home.join(".gitconfig"),
+        FakeEntry::File(b"[user]".to_vec()),
+    );
+    archive.add(
+        &home.join("Documents/Projects/a.txt"),
+        FakeEntry::File(b"x".to_vec()),
+    );
+    fixture.index(&archive).await;
+    fixture.custom_items("[[item]]\nname = \"bad name\"\npaths = [\"Documents\"]\n");
+    let action = json!({"action": "items", "snapshot": "test-archive"});
+
+    for broker in [fixture.session(), fixture.admin(0)] {
+        let listed = data(&broker, &archive, "items-1", action.clone()).await;
+        assert_eq!(listed["source"], "cache");
+        assert_eq!(listed["snapshot"], "test-archive");
+        assert_eq!(listed["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["notes"][0]["code"], "custom_items_unreadable");
+        assert_eq!(listed["notes"][0]["level"], "warning");
+        let items = &listed["items"];
+        let plugin = find(items, "omarchy-plugin:acme.weather").unwrap();
+        assert_eq!(plugin["kind"], "omarchy_plugin");
+        assert_eq!(
+            plugin["paths"],
+            json!([fixture.archived(".config/omarchy/plugins/acme.weather")])
+        );
+        assert_eq!(plugin["present_paths"], 1);
+        assert_eq!(plugin["requires_closed"], json!([]));
+        let git = find(items, "app:git").unwrap();
+        assert_eq!(git["kind"], "app");
+        assert_eq!(git["present_paths"], 1);
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| !item["id"].as_str().unwrap().starts_with("custom:"))
+        );
+    }
+
+    // A readable item file adds its items without a note.
+    fixture.custom_items(
+        "[[item]]\nname = \"projects\"\nlabel = \"Projects\"\npaths = [\"Documents/Projects\"]\n",
+    );
+    let listed = data(&fixture.session(), &archive, "items-2", action).await;
+    assert_eq!(listed["notes"], json!([]));
+    let custom = find(&listed["items"], "custom:projects").unwrap();
+    assert_eq!(custom["kind"], "custom");
+    assert_eq!(custom["label"], "Projects");
+    assert_eq!(custom["present_paths"], 1);
+    assert!(find(&listed["items"], "omarchy-plugin:acme.weather").is_some());
+
+    // Discovery reads only the cache: no Borg extraction, and a snapshot the
+    // cache does not know is refused.
+    let envelope = call(
+        &fixture.session(),
+        &archive,
+        "items-3",
+        json!({"action": "items", "snapshot": "absent"}),
+    )
+    .await;
+    assert!(!envelope.ok);
+    assert_eq!(extractions(&archive), 0);
+}
+
+#[tokio::test]
+async fn item_plan_resolves_paths_and_plugins_live_without_changing_files() {
+    let fixture = Fixture::new();
+    let home = fixture.home.path.clone();
+    let notes = home.join("Documents/notes.txt");
+    fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    fs::create_dir_all(home.join(".config/omarchy/plugins")).unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(&notes, FakeEntry::File(b"archived".to_vec()));
+    add_plugin(&fixture, &mut archive);
+    let session = with_proc_root(fixture.session(), &fixture.root.join("no-proc"));
+    let plan_of =
+        |item: String| json!({"action": "item_plan", "snapshot": "test-archive", "item": item});
+
+    let plan = data(
+        &session,
+        &archive,
+        "plan-path",
+        plan_of(format!("path:{}", path_of(&notes))),
+    )
+    .await;
+    let item = &plan["item"];
+    assert_eq!(item["id"], format!("path:{}", path_of(&notes)));
+    assert_eq!(item["kind"], "path");
+    assert_eq!(item["label"], "notes.txt");
+    assert_eq!(item["description"], "File");
+    assert_eq!(item["snapshot"], "test-archive");
+    assert_eq!(item["snapshot_id"], "a".repeat(64));
+    assert_eq!(item["paths"], json!([path_of(&notes)]));
+    assert_eq!(item["missing_paths"], json!([]));
+    assert_eq!(item["post_actions"], json!([]));
+    assert_eq!(item["running_apps"], json!([]));
+    assert_eq!(plan["plan"]["snapshot"], "test-archive");
+    assert_eq!(plan["plan"]["snapshot_id"], "a".repeat(64));
+    let entry = &plan["plan"]["entries"][0];
+    assert_eq!(entry["archive_path"], path_of(&notes));
+    assert_eq!(entry["target"], json!(notes));
+    assert_eq!(entry["action"], "create");
+
+    let plugin = home.join(".config/omarchy/plugins/acme.weather");
+    let plan = data(
+        &session,
+        &archive,
+        "plan-plugin",
+        plan_of("omarchy-plugin:acme.weather".into()),
+    )
+    .await;
+    let item = &plan["item"];
+    assert_eq!(item["kind"], "omarchy_plugin");
+    assert_eq!(item["label"], "acme.weather");
+    assert_eq!(item["paths"], json!([path_of(&plugin)]));
+    assert_eq!(
+        kinds(&item["post_actions"]),
+        ["omarchy_plugin_rescan", "omarchy_plugin_enable"]
+    );
+    assert_eq!(
+        item["post_actions"][1]["argv"],
+        json!([
+            "omarchy",
+            "plugin",
+            "enable",
+            "acme.weather",
+            "right",
+            "--index",
+            "0"
+        ])
+    );
+    let entry = &plan["plan"]["entries"][0];
+    assert_eq!(entry["target"], json!(plugin));
+    assert_eq!(entry["action"], "create");
+
+    // Planning never publishes anything.
+    assert!(!notes.exists());
+    assert!(!plugin.exists());
+    assert!(!fixture.home.restored_root("test").exists());
+}
+
+#[tokio::test]
+async fn items_missing_from_the_snapshot_are_typed_not_in_snapshot() {
+    let fixture = Fixture::new();
+    let mut archive = FakeArchive::new();
+    archive.add(
+        &fixture.home.path.join("present.txt"),
+        FakeEntry::File(b"x".to_vec()),
+    );
+    let items = [
+        format!("path:{}", fixture.archived("absent.txt")),
+        "omarchy-plugin:missing".to_owned(),
+        "omarchy-theme:missing".to_owned(),
+        "app:git".to_owned(),
+    ];
+    for broker in [fixture.session(), fixture.admin(0)] {
+        for item in &items {
+            for action in [
+                json!({"action": "item_plan", "snapshot": "test-archive", "item": item}),
+                json!({"action": "item_restore", "snapshot": "test-archive", "item": item,
+                    "confirmation": "replace"}),
+            ] {
+                assert_eq!(
+                    error_code(&broker, &archive, action).await,
+                    "not_in_snapshot",
+                    "{item}"
+                );
+            }
+        }
+    }
+    assert_eq!(extractions(&archive), 0);
+}
+
+#[tokio::test]
+async fn session_items_are_confined_to_the_callers_home() {
+    let fixture = Fixture::new();
+    let outside = fixture.root.join("etc/hosts");
+    let mut archive = FakeArchive::new();
+    archive.add(&outside, FakeEntry::File(b"hosts".to_vec()));
+    archive.add(&fixture.home.path, FakeEntry::Directory);
+    let item = format!("path:{}", path_of(&outside));
+    let plan = json!({"action": "item_plan", "snapshot": "test-archive", "item": item});
+    let restore = json!({"action": "item_restore", "snapshot": "test-archive", "item": item,
+        "confirmation": "replace"});
+    let session = fixture.session();
+    assert_eq!(
+        error_code(&session, &archive, plan.clone()).await,
+        "admin_required"
+    );
+    assert_eq!(
+        error_code(&session, &archive, restore).await,
+        "admin_required"
+    );
+    // The home itself is not strictly below the home either.
+    assert_eq!(
+        error_code(
+            &session,
+            &archive,
+            json!({"action": "item_plan", "snapshot": "test-archive",
+                "item": format!("path:{}", path_of(&fixture.home.path))}),
+        )
+        .await,
+        "admin_required"
+    );
+    assert_eq!(extractions(&archive), 0);
+    assert!(!outside.exists());
+
+    // An administrator may plan the same item.
+    let planned = data(&fixture.admin(0), &archive, "admin-plan", plan).await;
+    assert_eq!(planned["item"]["paths"], json!([path_of(&outside)]));
+    assert!(!outside.exists());
+}
+
+#[tokio::test]
+async fn item_restore_requires_confirmation_and_records_the_item() {
+    let fixture = Fixture::new();
+    let plugin = fixture
+        .home
+        .path
+        .join(".config/omarchy/plugins/acme.weather");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(plugin.join("Widget.qml"), "current").unwrap();
+    let mut archive = FakeArchive::new();
+    add_plugin(&fixture, &mut archive);
+    let session = with_proc_root(fixture.session(), &fixture.root.join("no-proc"));
+    let restore = |confirmation: &str| {
+        json!({"action": "item_restore", "snapshot": "test-archive",
+            "item": "omarchy-plugin:acme.weather", "confirmation": confirmation})
+    };
+    for confirmation in ["", "yes", "replac", "replace now"] {
+        assert_eq!(
+            error_code(&session, &archive, restore(confirmation)).await,
+            "confirmation_required",
+            "{confirmation:?}"
+        );
+    }
+    assert_eq!(extractions(&archive), 0);
+    assert_eq!(read(&plugin.join("Widget.qml")), "current");
+
+    let restored = data(&session, &archive, "item-1", restore("Replace")).await;
+    let summary: RestoreSummary = serde_json::from_value(restored["restore"].clone()).unwrap();
+    assert_eq!(summary.state, RecordState::Applied);
+    assert_eq!(summary.item.as_deref(), Some("omarchy-plugin:acme.weather"));
+    assert_eq!(summary.label.as_deref(), Some("acme.weather"));
+    assert_eq!(summary.requested_by, fixture.home.uid);
+    assert!(summary.id.ends_with("-item-1"));
+    assert!(summary.can_undo);
+    assert_eq!(summary.entries[0].target, plugin);
+    assert_eq!(
+        kinds(&restored["post_actions"]),
+        ["omarchy_plugin_rescan", "omarchy_plugin_enable"]
+    );
+    assert_eq!(
+        restored["post_actions"][0]["argv"],
+        json!(["omarchy-shell", "shell", "rescanPlugins"])
+    );
+    assert!(restored["notes"].is_array());
+    assert_eq!(read(&plugin.join("Widget.qml")), "Item {}");
+    assert_eq!(read(&summary.entries[0].kept.join("Widget.qml")), "current");
+    // shell.json is never replaced by a plugin item.
+    assert!(
+        !fixture
+            .home
+            .path
+            .join(".config/omarchy/shell.json")
+            .exists()
+    );
+
+    // The history shows the item and undo brings the previous version back.
+    let listed = data(&session, &archive, "list", json!({"action": "restores"})).await;
+    assert_eq!(listed["restores"][0]["item"], "omarchy-plugin:acme.weather");
+    assert_eq!(listed["restores"][0]["label"], "acme.weather");
+    data(
+        &session,
+        &archive,
+        "undo",
+        json!({"action": "restore_undo", "id": summary.id}),
+    )
+    .await;
+    assert_eq!(read(&plugin.join("Widget.qml")), "current");
+}
+
+#[tokio::test]
+async fn item_restore_waits_until_required_applications_are_closed() {
+    let fixture = Fixture::new();
+    let settings = fixture.home.path.join("Projects/app/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, "current").unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(&settings, FakeEntry::File(b"archived".to_vec()));
+    fixture.custom_items(
+        "[[item]]\nname = \"app\"\nlabel = \"App\"\npaths = [\"Projects/app\", \"Missing\"]\n\
+         requires_closed = [\"myapp\", \"otherapp\"]\n",
+    );
+    let proc_root = fixture.root.join("proc");
+    fs::create_dir_all(proc_root.join("4242")).unwrap();
+    fs::write(proc_root.join("4242/comm"), "myapp\n").unwrap();
+    // Only numeric process entries count.
+    fs::create_dir_all(proc_root.join("self")).unwrap();
+    fs::write(proc_root.join("self/comm"), "otherapp\n").unwrap();
+    let session = with_proc_root(fixture.session(), &proc_root);
+
+    let plan = data(
+        &session,
+        &archive,
+        "plan",
+        json!({"action": "item_plan", "snapshot": "test-archive", "item": "custom:app"}),
+    )
+    .await;
+    let item = &plan["item"];
+    assert_eq!(item["kind"], "custom");
+    assert_eq!(item["paths"], json!([fixture.archived("Projects/app")]));
+    assert_eq!(item["missing_paths"], json!([fixture.archived("Missing")]));
+    assert_eq!(item["requires_closed"], json!(["myapp", "otherapp"]));
+    assert_eq!(item["running_apps"], json!(["myapp"]));
+    assert!(
+        item["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note["code"] == "application_running")
+    );
+
+    let restore = json!({"action": "item_restore", "snapshot": "test-archive",
+        "item": "custom:app", "confirmation": "replace"});
+    for broker in [&session, &with_proc_root(fixture.admin(0), &proc_root)] {
+        assert_eq!(
+            error_code(broker, &archive, restore.clone()).await,
+            "apps_running"
+        );
+    }
+    assert_eq!(extractions(&archive), 0);
+    assert_eq!(read(&settings), "current");
+    assert!(!fixture.home.restored_root("test").exists());
+
+    fs::remove_file(proc_root.join("4242/comm")).unwrap();
+    let restored = data(&session, &archive, "item-2", restore).await;
+    assert_eq!(restored["restore"]["item"], "custom:app");
+    assert_eq!(restored["restore"]["label"], "App");
+    assert_eq!(restored["post_actions"], json!([]));
+    assert_eq!(read(&settings), "archived");
+}
+
+#[tokio::test]
+async fn search_and_versions_answer_from_the_cache_and_validate_input() {
+    let mut fixture = Fixture::new();
+    let notes = fixture.home.path.join("notes.txt");
+    let other = fixture.home.path.join("Documents/notes-2.txt");
+    let mut archive = FakeArchive::new();
+    archive.add(&notes, FakeEntry::File(b"notes".to_vec()));
+    archive.add(&other, FakeEntry::File(b"other notes".to_vec()));
+    fixture.index(&archive).await;
+    let session = fixture.session();
+
+    let found = data(
+        &session,
+        &archive,
+        "search-1",
+        json!({"action": "search", "query": "notes"}),
+    )
+    .await;
+    assert_eq!(found["source"], "cache");
+    assert_eq!(found["offset"], 0);
+    assert_eq!(found["limit"], 200);
+    assert_eq!(found["total"], 2);
+    assert_eq!(found["truncated"], false);
+    assert_eq!(found["total_capped"], false);
+    let mut paths: Vec<&str> = found["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    paths.sort_unstable();
+    let mut expected = [path_of(&other), path_of(&notes)];
+    expected.sort_unstable();
+    assert_eq!(paths, expected);
+    for key in ["snapshot", "path", "kind", "size", "mtime"] {
+        assert!(found["entries"][0].get(key).is_some(), "{key}");
+    }
+    assert_eq!(found["entries"][0]["snapshot"], "test-archive");
+
+    let paged = data(
+        &session,
+        &archive,
+        "search-2",
+        json!({"action": "search", "query": "notes", "all_snapshots": true, "limit": 1}),
+    )
+    .await;
+    assert_eq!(paged["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(paged["truncated"], true);
+
+    for invalid in [
+        json!({"query": ""}),
+        json!({"query": "   "}),
+        json!({"query": "a".repeat(1025)}),
+        json!({"query": "a\u{0}b"}),
+        json!({"query": "notes", "limit": 0}),
+        json!({"query": "notes", "limit": 501}),
+        json!({"query": "notes", "offset": 1_000_001}),
+    ] {
+        let mut action = invalid.clone();
+        action["action"] = json!("search");
+        assert_eq!(
+            error_code(&session, &archive, action).await,
+            "invalid_request",
+            "{invalid}"
+        );
+    }
+
+    let versions = data(
+        &session,
+        &archive,
+        "versions-1",
+        json!({"action": "versions", "path": format!("/{}/", path_of(&notes))}),
+    )
+    .await;
+    assert_eq!(versions["source"], "cache");
+    assert_eq!(versions["path"], path_of(&notes));
+    assert_eq!(versions["versions"].as_array().unwrap().len(), 1);
+    let version = &versions["versions"][0];
+    for key in [
+        "type",
+        "size",
+        "mtime",
+        "mode",
+        "link_target",
+        "first_snapshot",
+        "last_snapshot",
+        "first_seen",
+        "last_seen",
+        "snapshots",
+        "deleted_after",
+        "deleted_seen",
+    ] {
+        assert!(version.get(key).is_some(), "{key}");
+    }
+    assert_eq!(version["type"], "file");
+    assert_eq!(version["size"], 5);
+    assert_eq!(version["first_snapshot"], "test-archive");
+    assert_eq!(version["snapshots"], 1);
+    let absent = data(
+        &session,
+        &archive,
+        "versions-2",
+        json!({"action": "versions", "path": fixture.archived("absent")}),
+    )
+    .await;
+    assert_eq!(absent["versions"], json!([]));
+    for path in ["", "/", "home/../etc", "home//x", "home/./x", "a\u{0}b"] {
+        assert_eq!(
+            error_code(
+                &session,
+                &archive,
+                json!({"action": "versions", "path": path})
+            )
+            .await,
+            "invalid_request",
+            "{path:?}"
+        );
+    }
+    assert_eq!(extractions(&archive), 0);
+}
+
+#[tokio::test]
+async fn cache_failures_of_search_are_not_reported_as_invalid_requests() {
+    let fixture = Fixture::new();
+    let archive = FakeArchive::new();
+    fs::write(&fixture.config.index.path, "not an index").unwrap();
+    let session = fixture.session();
+    for action in [
+        json!({"action": "search", "query": "notes"}),
+        json!({"action": "versions", "path": "home/notes"}),
+    ] {
+        assert_eq!(
+            error_code(&session, &archive, action.clone()).await,
+            "operation_failed",
+            "{action}"
+        );
+    }
+    fs::remove_file(&fixture.config.index.path).unwrap();
+    assert_eq!(
+        error_code(
+            &session,
+            &archive,
+            json!({"action": "search", "query": "notes"})
+        )
+        .await,
+        "stale_index"
+    );
+}
+
+#[tokio::test]
+async fn preview_reads_small_archived_files_and_classifies_them() {
+    let fixture = Fixture::new();
+    let home = fixture.home.path.clone();
+    let text = "grüße\n";
+    let limit = MAX_PREVIEW_BYTES as usize;
+    let mut archive = FakeArchive::new();
+    archive.add(&home.join("notes.txt"), FakeEntry::File(text.into()));
+    archive.add(&home.join("blob.bin"), FakeEntry::File(b"a\0b".to_vec()));
+    archive.add(&home.join("latin1.txt"), FakeEntry::File(vec![0xff, b'a']));
+    archive.add(&home.join("limit.txt"), FakeEntry::File(vec![b'a'; limit]));
+    archive.add(
+        &home.join("large.txt"),
+        FakeEntry::File(vec![b'a'; limit + 1]),
+    );
+    archive.add(
+        &home.join("Documents/inner.txt"),
+        FakeEntry::File(b"x".to_vec()),
+    );
+    archive.add(&home.join("link"), FakeEntry::Symlink("notes.txt".into()));
+    let session = fixture.session();
+    let preview = |relative: &str| {
+        json!({"action": "preview", "snapshot": "test-archive",
+            "path": format!("/{}", fixture.archived(relative))})
+    };
+
+    assert_eq!(
+        data(&session, &archive, "text", preview("notes.txt")).await,
+        json!({"snapshot": "test-archive", "snapshot_id": "a".repeat(64),
+            "path": fixture.archived("notes.txt"), "state": "text",
+            "size": text.len(), "text": text})
+    );
+    for (relative, state, size) in [
+        ("blob.bin", "binary", json!(3)),
+        ("latin1.txt", "binary", json!(2)),
+        ("large.txt", "too_large", json!(limit + 1)),
+        ("Documents", "not_regular_file", json!(0)),
+        ("link", "not_regular_file", json!(0)),
+        ("absent.txt", "absent", Value::Null),
+    ] {
+        let result = data(&session, &archive, "preview", preview(relative)).await;
+        assert_eq!(result["state"], state, "{relative}");
+        assert_eq!(result["size"], size, "{relative}");
+        assert_eq!(result["text"], Value::Null, "{relative}");
+        assert_eq!(result["path"], fixture.archived(relative));
+    }
+    let at_limit = data(&session, &archive, "limit", preview("limit.txt")).await;
+    assert_eq!(at_limit["state"], "text");
+    assert_eq!(at_limit["text"].as_str().unwrap().len(), limit);
+    // Only the four regular files within the limit were extracted.
+    assert_eq!(extractions(&archive), 4);
+    // A preview publishes nothing and leaves no scratch copy behind.
+    assert!(!fixture.home.restored_root("test").exists());
+    assert_eq!(
+        fs::read_dir(&fixture.config.restore.staging_dir)
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn session_previews_stay_on_the_callers_own_files() {
+    let fixture = Fixture::new();
+    let outside = fixture.root.join("etc/hosts");
+    let theirs = fixture.home.path.join("shared/theirs.txt");
+    let mut archive = FakeArchive::new();
+    archive.add(&outside, FakeEntry::File(b"hosts".to_vec()));
+    archive.add_owned(
+        &theirs,
+        FakeEntry::File(b"theirs".to_vec()),
+        fixture.home.uid + 1,
+    );
+    let preview = |path: &Path| json!({"action": "preview", "snapshot": "test-archive", "path": path_of(path)});
+    let session = fixture.session();
+    for path in [&outside, &fixture.home.path, &theirs] {
+        assert_eq!(
+            error_code(&session, &archive, preview(path)).await,
+            "admin_required",
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(extractions(&archive), 0);
+
+    let admin = fixture.admin(0);
+    assert_eq!(
+        data(&admin, &archive, "theirs", preview(&theirs)).await["text"],
+        "theirs"
+    );
+    assert_eq!(
+        data(&admin, &archive, "outside", preview(&outside)).await["text"],
+        "hosts"
+    );
+    for broker in [&session, &admin] {
+        for path in ["", "/", "home/../etc", "home//x", "home/./x"] {
+            assert_eq!(
+                error_code(
+                    broker,
+                    &archive,
+                    json!({"action": "preview", "snapshot": "test-archive", "path": path}),
+                )
+                .await,
+                "invalid_request",
+                "{path:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_administrators_remap_another_home_into_the_bound_home() {
+    let fixture = Fixture::new();
+    let hypr = fixture.home.path.join(".config/hypr");
+    fs::create_dir_all(&hypr).unwrap();
+    fs::write(hypr.join("hyprland.conf"), "current").unwrap();
+    let mine = fixture.home.path.join("notes.txt");
+    let old_owner = nix::unistd::Uid::effective().as_raw().wrapping_add(4242);
+    let mut archive = FakeArchive::new();
+    for directory in [
+        "/home/olduser",
+        "/home/olduser/.config",
+        "/home/olduser/.config/hypr",
+    ] {
+        archive.add_owned(Path::new(directory), FakeEntry::Directory, old_owner);
+    }
+    archive.add_owned(
+        Path::new("/home/olduser/.config/hypr/hyprland.conf"),
+        FakeEntry::File(b"archived".to_vec()),
+        old_owner,
+    );
+    archive.add(&mine, FakeEntry::File(b"notes".to_vec()));
+    let selection = "home/olduser/.config/hypr";
+    let request = |action: &str, path: &str, from_home: &str| {
+        let mut request = json!({"action": action, "snapshot": "test-archive",
+            "path": path, "from_home": from_home});
+        if action == "restore_replace" {
+            request["confirmation"] = json!("replace");
+        }
+        request
+    };
+
+    let session = fixture.session();
+    let admin = fixture.admin(fixture.home.uid);
+    for action in ["restore_plan", "restore_replace"] {
+        // A session never remaps, even for a selection inside its own home.
+        for path in [selection.to_owned(), path_of(&mine)] {
+            assert_eq!(
+                error_code(&session, &archive, request(action, &path, "home/olduser")).await,
+                "admin_required",
+                "{action} {path}"
+            );
+        }
+        for from_home in [
+            "",
+            "etc",
+            "home",
+            "home/a/b",
+            "/home/olduser",
+            "home/../etc",
+        ] {
+            assert_eq!(
+                error_code(&admin, &archive, request(action, selection, from_home)).await,
+                "invalid_request",
+                "{action} {from_home:?}"
+            );
+        }
+    }
+    assert_eq!(extractions(&archive), 0);
+    assert_eq!(read(&hypr.join("hyprland.conf")), "current");
+
+    let plan = data(
+        &admin,
+        &archive,
+        "remap-plan",
+        request("restore_plan", selection, "home/olduser"),
+    )
+    .await;
+    assert_eq!(plan["entries"][0]["archive_path"], selection);
+    assert_eq!(plan["entries"][0]["target"], json!(hypr));
+    assert_eq!(plan["entries"][0]["action"], "replace");
+    assert_eq!(read(&hypr.join("hyprland.conf")), "current");
+
+    let applied: RestoreSummary = serde_json::from_value(
+        data(
+            &admin,
+            &archive,
+            "remap-1",
+            request("restore_replace", selection, "home/olduser"),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(applied.state, RecordState::Applied);
+    assert_eq!(applied.entries[0].archive_path, selection);
+    assert_eq!(applied.entries[0].target, hypr);
+    assert!(
+        applied.entries[0]
+            .kept
+            .starts_with(fixture.home.restored_root("test"))
+    );
+    let restored = hypr.join("hyprland.conf");
+    assert_eq!(read(&restored), "archived");
+    assert_eq!(fs::metadata(&restored).unwrap().uid(), fixture.home.uid);
+    assert_eq!(
+        read(&applied.entries[0].kept.join("hyprland.conf")),
+        "current"
+    );
+}
+
+#[tokio::test]
+async fn browse_compare_adds_live_metadata_confined_to_the_bound_home() {
+    let mut fixture = Fixture::new();
+    let home = fixture.home.path.clone();
+    let mut archive = FakeArchive::new();
+    archive.add(
+        &home.join("changed.txt"),
+        FakeEntry::File(b"archived".to_vec()),
+    );
+    archive.add(&home.join("gone.txt"), FakeEntry::File(b"x".to_vec()));
+    archive.add(&home.join("kind"), FakeEntry::File(b"x".to_vec()));
+    archive.add(
+        &fixture.root.join("etc/hosts"),
+        FakeEntry::File(b"hosts".to_vec()),
+    );
+    fs::write(home.join("changed.txt"), "changed live").unwrap();
+    fs::create_dir(home.join("kind")).unwrap();
+    fixture.index(&archive).await;
+    let browse = |parent: &Path, compare: Option<bool>| {
+        let mut action = json!({"action": "browse", "snapshot": "test-archive",
+            "parent": path_of(parent)});
+        if let Some(compare) = compare {
+            action["compare"] = json!(compare);
+        }
+        action
+    };
+    let live_of = |page: &Value, path: &Path| {
+        page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == path_of(path))
+            .unwrap()["live"]
+            .clone()
+    };
+
+    for broker in [fixture.session(), fixture.admin(0)] {
+        let page = data(&broker, &archive, "compare", browse(&home, Some(true))).await;
+        assert_eq!(page["total"], 3);
+        let changed = live_of(&page, &home.join("changed.txt"));
+        assert_eq!(changed["state"], "changed");
+        assert_eq!(changed["kind"], "file");
+        assert_eq!(changed["size"], "changed live".len());
+        assert!(changed["mtime"].is_string());
+        assert_eq!(
+            live_of(&page, &home.join("gone.txt")),
+            json!({"state": "missing", "kind": null, "size": null, "mtime": null})
+        );
+        let kind = live_of(&page, &home.join("kind"));
+        assert_eq!(kind["state"], "type_changed");
+        assert_eq!(kind["kind"], "directory");
+
+        // Entries outside the bound home are never inspected.
+        let page = data(
+            &broker,
+            &archive,
+            "outside",
+            browse(&fixture.root, Some(true)),
+        )
+        .await;
+        assert_eq!(
+            live_of(&page, &fixture.root.join("etc"))["state"],
+            "out_of_scope"
+        );
+        assert!(live_of(&page, &home)["state"].is_string());
+
+        let plain = data(&broker, &archive, "plain", browse(&home, None)).await;
+        assert!(
+            plain["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry.get("live").is_none())
+        );
+    }
+    assert_eq!(extractions(&archive), 0);
+}
