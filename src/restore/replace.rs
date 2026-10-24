@@ -22,13 +22,15 @@ use tempfile::Builder;
 
 use super::fsops::{
     EntryAt, common_device, create_directory_all_no_follow, device_of_directory, ensure_no_mounts,
-    exists_no_follow, parent_owner, private_directory_chain, remove_empty_tree_no_follow,
-    remove_tree_no_follow, rename_at, staging_root_for, swap_entries, tree_bytes,
+    ensure_staging_possible, exists_no_follow, parent_owner, private_directory_chain,
+    remove_empty_tree_no_follow, remove_staging_no_follow, remove_tree_no_follow, rename_at,
+    staging_root_for, swap_entries, sync_renamed, tree_bytes,
 };
 use super::journal::{
-    EntryKind, EntryState, JournalLock, MAX_RECORD_ENTRIES, RECORD_VERSION, RecordEntry,
-    RecordState, RestoreRecord, create_record, list_records, load_record, new_record_id,
-    record_exists, save_record, scan_records,
+    EntryKind, EntryState, JOURNAL_WAIT, JournalLock, MAX_RECORD_ENTRIES, PUBLICATION_WAIT,
+    RECORD_VERSION, RecordEntry, RecordLock, RecordState, RestoreRecord, assign_sequence,
+    create_record, list_records, load_record, new_record_id, record_exists, record_sequence,
+    save_record, scan_records,
 };
 use super::verify::verify_extracted_manifest;
 use super::{
@@ -206,7 +208,8 @@ fn confined_owner(scope: RestoreScope, home: Option<&HomeBinding>) -> Result<Opt
 }
 
 /// The home that receives kept versions: every target parent must be inside
-/// it and on its filesystem.
+/// it and on its filesystem and btrfs subvolume, since kept versions are
+/// renamed there.
 fn kept_home<'a>(
     request: &'a InPlaceRequest,
     parents: &[PathBuf],
@@ -223,12 +226,15 @@ fn kept_home<'a>(
     )
 }
 
-/// Location checks shared by the plan and the restore.
-fn check_publication(request: &InPlaceRequest, parents: &[PathBuf]) -> Result<()> {
+/// Location checks shared by the plan and the restore. Targets on a
+/// filesystem or btrfs subvolume that cannot hold root-only staging are
+/// refused for every scope; a session must also keep previous versions in
+/// the home.
+fn check_publication(config: &Config, request: &InPlaceRequest, parents: &[PathBuf]) -> Result<()> {
     if parents.is_empty() {
         return Ok(());
     }
-    common_device(parents)?;
+    ensure_staging_possible(config, parents)?;
     if request.scope == RestoreScope::Session && kept_home(request, parents)?.is_none() {
         return Err(anyhow::Error::new(crate::ui::UiRefusal::AdminRequired)
             .context("session restores keep previous versions only inside the home directory"));
@@ -483,7 +489,7 @@ fn build_plan(
     );
     let targets: Vec<&Path> = publish.iter().map(|entry| entry.target.as_path()).collect();
     ensure_no_mounts(&targets)?;
-    check_publication(request, &target_parents(&publish)?)?;
+    check_publication(config, request, &target_parents(&publish)?)?;
     Ok(InPlacePlan {
         snapshot: live.snapshot.clone(),
         snapshot_id: live.snapshot_id.clone(),
@@ -580,10 +586,16 @@ where
         );
     }
     let paths = selected_paths(config, request)?;
-    create_directory_all_no_follow(&config.backup.state_dir, Mode::from_bits_truncate(0o700))?;
-    let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Shared)?;
-    let journal_lock = JournalLock::acquire(&config.backup.state_dir)?;
-    recover_locked(config, &journal_lock)?;
+    let state_dir = &config.backup.state_dir;
+    create_directory_all_no_follow(state_dir, Mode::from_bits_truncate(0o700))?;
+    let _lock = LocalLock::acquire(state_dir, LockMode::Shared)?;
+    // The journal lock is held only to recover, to record and to publish.
+    // Validation and extraction run without it; the record lock taken with
+    // the record keeps recovery away from this restore meanwhile.
+    {
+        let journal = JournalLock::acquire_async(state_dir, JOURNAL_WAIT).await?;
+        recover_locked(config, &journal)?;
+    }
 
     let report = |phase, current, total, files, bytes| {
         progress(RestoreProgress {
@@ -626,12 +638,79 @@ where
     let live = narrow_plan(&plan.live, &extract_paths);
 
     let live_owner = confined_owner(request.scope, request.home.as_ref())?;
+    let (mut record, record_lock, kept_owner) = {
+        let journal = JournalLock::acquire_async(state_dir, JOURNAL_WAIT).await?;
+        prepare_record(
+            config, request, &plan, &publish, &live, live_owner, &journal,
+        )?
+    };
+
+    let staged = stage(backend, config, request, &live, &record, &report).await;
+    let journal = match staged {
+        Ok(()) => JournalLock::acquire_async(state_dir, PUBLICATION_WAIT).await,
+        Err(error) => Err(error),
+    };
+    let journal = match journal {
+        Ok(journal) => journal,
+        Err(error) => {
+            abandon_unpublished(config, &mut record, live_owner).await;
+            return Err(error);
+        }
+    };
+    if let Err(error) = publish_staged(
+        config,
+        request,
+        &live,
+        &mut record,
+        &report,
+        kept_owner,
+        &journal,
+    ) {
+        return Err(fail_publication(
+            config,
+            &mut record,
+            live_owner,
+            kept_owner,
+            error,
+        ));
+    }
+    record.state = RecordState::Applied;
+    record.kept_bytes = kept_bytes(&record, kept_owner);
+    save_record(state_dir, &mut record)?;
+    drop(journal);
+    drop(record_lock);
+    if let Err(error) = remove_staging_no_follow(&record.staging) {
+        tracing::warn!(restore = %record.id, "failed to remove restore staging: {error:#}");
+    }
+    report(
+        RestorePhase::Complete,
+        record.entries.len() as u64,
+        record.entries.len() as u64,
+        record.files,
+        record.bytes,
+    );
+    Ok(record)
+}
+
+/// Under the journal lock: create staging, the kept root and the `prepared`
+/// record together with its record lock. Also returns the owner required for
+/// the kept tree.
+fn prepare_record(
+    config: &Config,
+    request: &InPlaceRequest,
+    plan: &InPlacePlan,
+    publish: &[&PlannedEntry],
+    live: &RestorePlan,
+    live_owner: Option<u32>,
+    _journal: &JournalLock,
+) -> Result<(RestoreRecord, RecordLock, Option<u32>)> {
+    let state_dir = &config.backup.state_dir;
     let id = new_record_id(request.record_seed.as_deref())?;
     ensure!(
-        !record_exists(&config.backup.state_dir, &id)?,
+        !record_exists(state_dir, &id)?,
         "restore record already exists"
     );
-    let parents = target_parents(&publish)?;
+    let parents = target_parents(publish)?;
     let targets: Vec<&Path> = publish.iter().map(|entry| entry.target.as_path()).collect();
     let staging_root = staging_root_for(config, &parents, &targets)?;
     ensure_staging_capacity(&staging_root, live.bytes)?;
@@ -642,7 +721,7 @@ where
         .keep();
 
     let now = utc_now();
-    let mut record = RestoreRecord {
+    let record = RestoreRecord {
         version: RECORD_VERSION,
         id,
         host: config.host.id.clone(),
@@ -676,59 +755,85 @@ where
             })
             .collect::<Result<_>>()?,
     };
-    if let Err(error) = create_record(&config.backup.state_dir, &record) {
-        let _ = remove_tree_no_follow(&staging, None);
-        let _ = remove_empty_tree_no_follow(&kept_root, live_owner);
-        return Err(error);
+    let created = kept_dir_owner(&kept_root, live_owner).and_then(|kept_owner| {
+        let lock = RecordLock::acquire(state_dir, &record.id)?;
+        create_record(state_dir, &record)?;
+        Ok((lock, kept_owner))
+    });
+    match created {
+        Ok((lock, kept_owner)) => Ok((record, lock, kept_owner)),
+        Err(error) => {
+            if let Err(cleanup) = remove_staging_no_follow(&staging) {
+                tracing::warn!("failed to remove restore staging: {cleanup:#}");
+            }
+            let _ = remove_empty_tree_no_follow(&kept_root, live_owner);
+            Err(error)
+        }
     }
+}
 
-    let result = stage_and_publish(backend, config, request, &live, &mut record, &report).await;
-    if let Err(error) = result {
-        // A staged path whose tree went live holds the previous version; it
-        // is kept before anything is reverted and staging is never removed
-        // while it may still hold one.
-        let settled = settle_live_entries(&mut record, live_owner);
-        let revert = revert_published(&mut record, live_owner);
-        let reverted = settled
-            && revert.is_ok()
-            && record
-                .entries
-                .iter()
-                .all(|entry| entry.state != EntryState::Published);
-        record.state = if reverted {
-            RecordState::Failed
-        } else {
-            RecordState::Partial
-        };
-        let _ = save_record(&config.backup.state_dir, &mut record);
-        if settled {
-            let _ = remove_tree_no_follow(&record.staging, None);
-        }
-        if reverted {
-            let _ = remove_empty_tree_no_follow(&record.kept_root, live_owner);
-            return Err(error);
-        }
-        let detail = revert.err().map(|revert| format!(": {revert:#}"));
-        return Err(error.context(format!(
-            "restore {} could not be fully reverted and is recorded as partial{}",
-            record.id,
-            detail.unwrap_or_default()
-        )));
-    }
-    record.state = RecordState::Applied;
-    record.kept_bytes = kept_bytes(&record, live_owner);
-    save_record(&config.backup.state_dir, &mut record)?;
-    if let Err(error) = remove_tree_no_follow(&record.staging, None) {
+/// A restore that failed before anything was published: its staging holds
+/// only archived copies and is removed. The record becomes `failed`; while
+/// the journal stays busy it remains `prepared`, and recovery settles it once
+/// this process has released the record lock.
+async fn abandon_unpublished(config: &Config, record: &mut RestoreRecord, live_owner: Option<u32>) {
+    if let Err(error) = remove_staging_no_follow(&record.staging) {
         tracing::warn!(restore = %record.id, "failed to remove restore staging: {error:#}");
     }
-    report(
-        RestorePhase::Complete,
-        record.entries.len() as u64,
-        record.entries.len() as u64,
-        record.files,
-        record.bytes,
-    );
-    Ok(record)
+    match JournalLock::acquire_async(&config.backup.state_dir, JOURNAL_WAIT).await {
+        Ok(journal) => {
+            record.state = RecordState::Failed;
+            if let Err(error) = save_record(&config.backup.state_dir, record) {
+                tracing::warn!(restore = %record.id, "failed to record the failed restore: {error:#}");
+            }
+            let _ = remove_empty_tree_no_follow(&record.kept_root, live_owner);
+            drop(journal);
+        }
+        Err(error) => {
+            tracing::warn!(restore = %record.id, "the failed restore is reconciled later: {error:#}");
+        }
+    }
+}
+
+/// Under the journal lock, after publication failed: keep every previous
+/// version that went into staging, swap published paths back and record the
+/// outcome. Staging is removed only when no previous version remains in it.
+fn fail_publication(
+    config: &Config,
+    record: &mut RestoreRecord,
+    live_owner: Option<u32>,
+    kept_owner: Option<u32>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let settled = settle_live_entries(record, &Ok(kept_owner));
+    let revert = revert_published(record, live_owner, kept_owner);
+    let reverted = settled
+        && revert.is_ok()
+        && record
+            .entries
+            .iter()
+            .all(|entry| entry.state != EntryState::Published);
+    record.state = if reverted {
+        RecordState::Failed
+    } else {
+        RecordState::Partial
+    };
+    let _ = save_record(&config.backup.state_dir, record);
+    if settled {
+        if let Err(cleanup) = remove_staging_no_follow(&record.staging) {
+            tracing::warn!(restore = %record.id, "failed to remove restore staging: {cleanup:#}");
+        }
+    }
+    if reverted {
+        let _ = remove_empty_tree_no_follow(&record.kept_root, kept_owner);
+        return error;
+    }
+    let detail = revert.err().map(|revert| format!(": {revert:#}"));
+    error.context(format!(
+        "restore {} could not be fully reverted and is recorded as partial{}",
+        record.id,
+        detail.unwrap_or_default()
+    ))
 }
 
 /// Restrict a validated plan to `paths`, their descendants and ancestors.
@@ -855,12 +960,13 @@ pub(crate) fn parse_mode(value: &str) -> Option<u32> {
     Some(mode)
 }
 
-async fn stage_and_publish<B, R>(
+/// Extract, verify and prepare every staged tree without the journal lock.
+async fn stage<B, R>(
     backend: &B,
     config: &Config,
     request: &InPlaceRequest,
     live: &RestorePlan,
-    record: &mut RestoreRecord,
+    record: &RestoreRecord,
     report: &R,
 ) -> Result<()>
 where
@@ -928,17 +1034,38 @@ where
             confine_session_tree(&entry.staged, home)?;
         }
     }
-    revalidate_snapshot(backend, live).await?;
+    revalidate_snapshot(backend, live).await
+}
 
+/// Publish the staged trees under the journal lock. Everything that another
+/// operation may have changed since planning is checked again here: mount
+/// points, owners, and what is live at each target right before its rename.
+fn publish_staged<R>(
+    config: &Config,
+    request: &InPlaceRequest,
+    live: &RestorePlan,
+    record: &mut RestoreRecord,
+    report: &R,
+    kept_owner: Option<u32>,
+    journal: &JournalLock,
+) -> Result<()>
+where
+    R: Fn(RestorePhase, u64, u64, u64, u64),
+{
+    let state_dir = &config.backup.state_dir;
     for entry in &mut record.entries {
-        let metadata = fs::symlink_metadata(&entry.staged)?;
-        entry.staged_inode = (metadata.dev(), metadata.ino());
+        let staged = EntryAt::open(&entry.staged, None)?;
+        let stat = staged
+            .stat()?
+            .with_context(|| format!("staged path {} is missing", entry.staged.display()))?;
+        entry.staged_inode = (stat.st_dev, stat.st_ino);
     }
+    assign_sequence(state_dir, &record.id, journal)?;
     record.state = RecordState::Publishing;
-    save_record(&config.backup.state_dir, record)?;
+    save_record(state_dir, record)?;
 
     let total = record.entries.len() as u64;
-    let owner = kept_owner(request, &record.kept_root);
+    let owner = kept_ids(request, &record.kept_root);
     let live_owner = confined_owner(request.scope, request.home.as_ref())?;
     let targets: Vec<&Path> = record
         .entries
@@ -974,16 +1101,17 @@ where
         let relative: Vec<&str> = relative.iter().map(String::as_str).collect();
         private_directory_chain(&record.kept_root, &relative, owner)?;
         // Every rename below goes through these parent descriptors; a session
-        // requires them, and the live entry, to belong to the caller.
+        // requires them, and the live entry, to belong to the caller, and a
+        // kept directory inside a home must belong to the home owner.
         let target = EntryAt::open(&entry.target, live_owner)?;
-        let kept = EntryAt::open(&entry.kept, live_owner)?;
+        let kept = EntryAt::open(&entry.kept, kept_owner)?;
         let staged = EntryAt::open(&entry.staged, None)?;
         let current = target.stat()?;
         target.ensure_owner(current.as_ref(), live_owner)?;
         let previous = EntryKind::of_stat(current.as_ref(), &entry.target)?;
         // Recovery must know what the exchange is about to move into staging.
         record.entries[position].previous = previous;
-        save_record(&config.backup.state_dir, record)?;
+        save_record(state_dir, record)?;
         if previous == EntryKind::Absent {
             rename_at(&staged, &target, RenameFlags::RENAME_NOREPLACE)?;
         } else {
@@ -1004,8 +1132,12 @@ where
                 return Err(error.context("the previous version could not be kept"));
             }
         }
+        // The renames must be durable before the record calls them published.
+        for held in [&target, &kept, &staged] {
+            held.sync_parent()?;
+        }
         record.entries[position].state = EntryState::Published;
-        save_record(&config.backup.state_dir, record)?;
+        save_record(state_dir, record)?;
     }
     Ok(())
 }
@@ -1028,7 +1160,7 @@ fn prepare_kept_root(
             (home.uid, home.gid),
         );
     }
-    check_publication(request, parents)?;
+    check_publication(config, request, parents)?;
     let owner = (
         nix::unistd::Uid::effective().as_raw(),
         nix::unistd::Gid::effective().as_raw(),
@@ -1036,7 +1168,8 @@ fn prepare_kept_root(
     private_directory_chain(staging_root, &[&leaf], owner)
 }
 
-fn kept_owner(request: &InPlaceRequest, kept_root: &Path) -> (u32, u32) {
+/// Owner and group given to new kept directories.
+fn kept_ids(request: &InPlaceRequest, kept_root: &Path) -> (u32, u32) {
     match effective_home(request) {
         Some(home) if kept_root.starts_with(&home.path) => (home.uid, home.gid),
         _ => (
@@ -1147,18 +1280,23 @@ fn clear_file_capabilities(path: &Path) -> Result<()> {
 }
 
 /// Swap published entries back and remove the restored copies. Entries that
-/// cannot be swapped back stay published.
-fn revert_published(record: &mut RestoreRecord, owner: Option<u32>) -> Result<()> {
+/// cannot be swapped back stay published. `live_owner` confines the swap,
+/// `kept_owner` the removal of the restored copy from the kept tree.
+fn revert_published(
+    record: &mut RestoreRecord,
+    live_owner: Option<u32>,
+    kept_owner: Option<u32>,
+) -> Result<()> {
     let mut first_error = None;
     for entry in record.entries.iter_mut().rev() {
         if entry.state != EntryState::Published {
             continue;
         }
         let created = entry.previous == EntryKind::Absent;
-        match swap_entries(&entry.target, &entry.kept, created, owner) {
+        match swap_entries(&entry.target, &entry.kept, created, live_owner) {
             Ok(()) => {
                 entry.state = EntryState::Pending;
-                if let Err(error) = remove_tree_no_follow(&entry.kept, owner) {
+                if let Err(error) = remove_tree_no_follow(&entry.kept, kept_owner) {
                     tracing::warn!(
                         restore = %record.id,
                         "the reverted copy stays at {}: {error:#}",
@@ -1177,37 +1315,58 @@ fn revert_published(record: &mut RestoreRecord, owner: Option<u32>) -> Result<()
     }
 }
 
-/// Entries not marked published although their staged tree is live: the
-/// exchange happened, so their staged path holds the previous version. It is
-/// moved to the kept location and the entry is marked published. Returns
-/// false when a previous version had to stay in staging.
-fn settle_live_entries(record: &mut RestoreRecord, kept_owner: Option<u32>) -> bool {
+/// What the staged path of an entry shows after an interrupted publication.
+enum Staged {
+    /// It still holds the staged tree: nothing was published.
+    Unpublished,
+    /// The staged tree went live, and any previous version was kept.
+    Published,
+}
+
+/// Reconcile entries that are not marked published after a failed or
+/// interrupted publication. The decision is made on the staged side, which
+/// only this process can reach; the live target is never consulted, since
+/// its parent may have been renamed or replaced meanwhile:
+/// - the staged path still holds the staged inode: nothing was published;
+/// - the staged path is gone: the staged tree went live;
+/// - the staged path holds another inode: the exchange happened and it holds
+///   the previous version, which is moved to the kept location.
+///
+/// Returns false when a previous version stays in staging or a staged path
+/// could not be inspected; staging must then be kept.
+fn settle_live_entries(record: &mut RestoreRecord, kept_owner: &Result<Option<u32>>) -> bool {
     let mut settled = true;
     for entry in &mut record.entries {
-        if entry.state == EntryState::Published {
+        // Before publication starts, staged inodes are not recorded yet.
+        if entry.state != EntryState::Pending || entry.staged_inode == (0, 0) {
             continue;
         }
-        let live = EntryAt::open(&entry.target, None)
-            .and_then(|target| target.stat())
-            .ok()
-            .flatten()
-            .map(|stat| (stat.st_dev, stat.st_ino));
-        if live != Some(entry.staged_inode) {
-            continue;
-        }
-        let moved = EntryAt::open_if_present(&entry.staged, None).and_then(|staged| {
-            let Some(staged) = staged.filter(|staged| matches!(staged.stat(), Ok(Some(_)))) else {
-                return Ok(());
+        let outcome = (|| -> Result<Staged> {
+            let Some(staged) = EntryAt::open_if_present(&entry.staged, None)? else {
+                return Ok(Staged::Published);
             };
-            let kept = EntryAt::open(&entry.kept, kept_owner)?;
-            rename_at(&staged, &kept, RenameFlags::RENAME_NOREPLACE)
-        });
-        match moved {
-            Ok(()) => entry.state = EntryState::Published,
+            let Some(stat) = staged.stat()? else {
+                return Ok(Staged::Published);
+            };
+            if (stat.st_dev, stat.st_ino) == entry.staged_inode {
+                return Ok(Staged::Unpublished);
+            }
+            let owner = match kept_owner {
+                Ok(owner) => *owner,
+                Err(error) => bail!("the owner of the kept versions is unknown: {error:#}"),
+            };
+            let kept = EntryAt::open(&entry.kept, owner)?;
+            rename_at(&staged, &kept, RenameFlags::RENAME_NOREPLACE)?;
+            sync_renamed(&[&staged, &kept]);
+            Ok(Staged::Published)
+        })();
+        match outcome {
+            Ok(Staged::Published) => entry.state = EntryState::Published,
+            Ok(Staged::Unpublished) => {}
             Err(error) => {
                 tracing::warn!(
                     restore = %record.id,
-                    "the previous version of {} stays at {}: {error:#}",
+                    "the previous version of {} may stay at {}: {error:#}",
                     entry.target.display(),
                     entry.staged.display()
                 );
@@ -1216,6 +1375,30 @@ fn settle_live_entries(record: &mut RestoreRecord, kept_owner: Option<u32>) -> b
         }
     }
     settled
+}
+
+/// The uid that must own every directory of a kept tree that is changed or
+/// removed. A session is confined to the caller. Otherwise a kept root whose
+/// directory belongs to another user than this process (one inside a home)
+/// must belong to that user throughout, also for administrators: the user can
+/// move directories of others into it. Root-only kept roots in restore
+/// staging hold previous versions of any owner.
+fn kept_dir_owner(kept_root: &Path, confined: Option<u32>) -> Result<Option<u32>> {
+    if confined.is_some() {
+        return Ok(confined);
+    }
+    let effective = nix::unistd::Uid::effective().as_raw();
+    Ok(parent_owner(kept_root)?.filter(|owner| *owner != effective))
+}
+
+/// Which version of an entry is live: `Some(true)` the archived one,
+/// `Some(false)` the previous one, `None` when it was never published.
+fn archived_live(state: RecordState, entry: &RecordEntry) -> Option<bool> {
+    match entry.state {
+        EntryState::Pending => None,
+        EntryState::Reverted => Some(false),
+        EntryState::Published => Some(state != RecordState::Undone),
+    }
 }
 
 fn kept_bytes(record: &RestoreRecord, owner: Option<u32>) -> u64 {
@@ -1252,7 +1435,7 @@ fn authorize(
 }
 
 /// Undo (`Undone`) or redo (`Applied`) a restore by swapping every published
-/// entry with its kept version.
+/// entry whose other version is live with its kept version.
 pub fn swap_restore(
     config: &Config,
     id: &str,
@@ -1265,88 +1448,164 @@ pub fn swap_restore(
         matches!(desired, RecordState::Applied | RecordState::Undone),
         "a restore can only be undone or redone"
     );
-    let journal_lock = JournalLock::acquire(&config.backup.state_dir)?;
+    let state_dir = &config.backup.state_dir;
+    let journal_lock = JournalLock::acquire(state_dir)?;
     recover_locked(config, &journal_lock)?;
-    let mut record = load_record(&config.backup.state_dir, id)?;
+    let mut record = load_record(state_dir, id)?;
     authorize(&record, scope, caller, home)?;
     ensure!(record.can_swap(), "this restore can no longer be changed");
-    match desired {
-        RecordState::Undone => ensure!(
-            matches!(record.state, RecordState::Applied | RecordState::Partial),
-            "this restore is not currently applied"
-        ),
-        _ => ensure!(
-            record.state == RecordState::Undone,
-            "this restore is not currently undone"
-        ),
-    }
-    let owner = confined_owner(scope, home)?;
-    ensure_no_newer_overlap(config, &record)?;
-    let published: Vec<usize> = record
+    let undo = desired == RecordState::Undone;
+    let mut archived: Vec<Option<bool>> = record
         .entries
         .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.state == EntryState::Published)
-        .map(|(position, _)| position)
+        .map(|entry| archived_live(record.state, entry))
         .collect();
-    let order: Vec<usize> = if desired == RecordState::Undone {
-        published.iter().rev().copied().collect()
+    if undo {
+        ensure!(
+            matches!(record.state, RecordState::Applied | RecordState::Partial),
+            "this restore is not currently applied"
+        );
     } else {
-        published
-    };
-    // Only an undo of a path the restore created may find no kept version.
-    let kept_may_be_absent = |entry: &RecordEntry, direction: RecordState| {
-        direction == RecordState::Undone && entry.previous == EntryKind::Absent
-    };
-    let reverse = if desired == RecordState::Undone {
-        RecordState::Applied
-    } else {
-        RecordState::Undone
-    };
+        ensure!(
+            record.state == RecordState::Undone
+                || (record.state == RecordState::Partial && archived.contains(&Some(false))),
+            "this restore is not currently undone"
+        );
+    }
+    let owner = confined_owner(scope, home)?;
+    // Determined before anything moves: nothing may fail between the swaps
+    // and saving the record.
+    let kept_owner = kept_dir_owner(&record.kept_root, owner)?;
+    ensure_no_newer_overlap(config, &record)?;
+    // Undo swaps the entries whose archived version is live, newest first;
+    // redo swaps the others in publication order.
+    let mut order: Vec<usize> = (0..record.entries.len())
+        .filter(|position| archived[*position] == Some(undo))
+        .collect();
+    if undo {
+        order.reverse();
+    }
+    let paths: Vec<&Path> = order
+        .iter()
+        .flat_map(|position| {
+            let entry = &record.entries[*position];
+            [entry.target.as_path(), entry.kept.as_path()]
+        })
+        .collect();
+    ensure_no_mounts(&paths)?;
     let mut swapped = Vec::with_capacity(order.len());
+    let mut failure = None;
     for position in order {
-        let entry = &record.entries[position];
-        let absent_ok = kept_may_be_absent(entry, desired);
-        if let Err(error) = swap_entries(&entry.target, &entry.kept, absent_ok, owner) {
-            for previous in swapped.iter().rev() {
-                let entry: &RecordEntry = &record.entries[*previous];
-                let absent_ok = kept_may_be_absent(entry, reverse);
-                let _ = swap_entries(&entry.target, &entry.kept, absent_ok, owner);
+        match swap_entry(&record.entries[position], undo, owner, false) {
+            Ok(()) => {
+                archived[position] = Some(!undo);
+                swapped.push(position);
             }
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    if let Some(error) = failure {
+        let mut stuck = false;
+        for position in swapped.into_iter().rev() {
+            match swap_entry(&record.entries[position], !undo, owner, true) {
+                Ok(()) => archived[position] = Some(undo),
+                Err(back) => {
+                    tracing::warn!(
+                        restore = %record.id,
+                        "{} could not be swapped back: {back:#}",
+                        record.entries[position].target.display()
+                    );
+                    stuck = true;
+                }
+            }
+        }
+        if !stuck {
             return Err(error);
         }
-        swapped.push(position);
+        // Record which version of every path is live, so that a later undo
+        // or redo continues from here.
+        record.state = RecordState::Partial;
+        for (entry, archived) in record.entries.iter_mut().zip(&archived) {
+            if let Some(archived) = archived {
+                entry.state = if *archived {
+                    EntryState::Published
+                } else {
+                    EntryState::Reverted
+                };
+            }
+        }
+        record.kept_bytes = kept_bytes(&record, kept_owner);
+        save_record(state_dir, &mut record)?;
+        return Err(error.context(format!(
+            "restore {} stopped halfway and is recorded as partial",
+            record.id
+        )));
     }
     record.state = desired;
-    record.kept_bytes = kept_bytes(&record, owner);
-    save_record(&config.backup.state_dir, &mut record)?;
+    for entry in &mut record.entries {
+        if entry.state == EntryState::Reverted {
+            entry.state = EntryState::Published;
+        }
+    }
+    record.kept_bytes = kept_bytes(&record, kept_owner);
+    save_record(state_dir, &mut record)?;
     Ok(record)
 }
 
-/// Overlapping restores are undone and redone newest first. Otherwise the
-/// versions kept by different restores would be swapped into each other's
-/// kept directories, and discarding one could delete the original data.
+/// Swap one entry with its kept version, towards the previous version when
+/// `undo`. Only an undo of a path the restore created may find no kept
+/// version. `reversal` marks the swap that takes back a step of a failed
+/// undo or redo.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn swap_entry(entry: &RecordEntry, undo: bool, owner: Option<u32>, reversal: bool) -> Result<()> {
+    #[cfg(test)]
+    if reversal && FAIL_SWAP_BACK.with(std::cell::Cell::get) {
+        bail!("injected swap-back failure");
+    }
+    let absent_ok = undo && entry.previous == EntryKind::Absent;
+    swap_entries(&entry.target, &entry.kept, absent_ok, owner)
+}
+
+/// Overlapping restores are undone and redone newest first, in publication
+/// order. Otherwise the versions kept by different restores would be swapped
+/// into each other's kept directories, and discarding one could delete the
+/// original data.
 fn ensure_no_newer_overlap(config: &Config, record: &RestoreRecord) -> Result<()> {
+    let state_dir = &config.backup.state_dir;
     let targets: Vec<&Path> = record
         .entries
         .iter()
-        .filter(|entry| entry.state == EntryState::Published)
+        .filter(|entry| entry.state != EntryState::Pending)
         .map(|entry| entry.target.as_path())
         .collect();
-    let newer = scan_records(&config.backup.state_dir, |other| {
-        matches!(other.state, RecordState::Applied | RecordState::Partial)
-            && (other.created_at, &other.id) > (record.created_at, &record.id)
+    // Publication sequence first; records without one are older than all
+    // others and keep their previous order by creation time and ID.
+    let order = |other: &RestoreRecord| -> Result<_> {
+        Ok((
+            record_sequence(state_dir, &other.id)?,
+            other.created_at,
+            other.id.clone(),
+        ))
+    };
+    let own = order(record)?;
+    let candidates = scan_records(state_dir, |other| {
+        matches!(other.state, RecordState::Applied | RecordState::Partial) && other.id != record.id
     })?;
-    for other in &newer {
-        for entry in other
+    for other in &candidates {
+        let overlap = other
             .entries
             .iter()
-            .filter(|entry| entry.state == EntryState::Published)
-        {
-            if targets
-                .iter()
-                .any(|target| target.starts_with(&entry.target) || entry.target.starts_with(target))
-            {
+            .filter(|entry| archived_live(other.state, entry) == Some(true))
+            .find(|entry| {
+                targets.iter().any(|target| {
+                    target.starts_with(&entry.target) || entry.target.starts_with(target)
+                })
+            });
+        if let Some(entry) = overlap {
+            if order(other)? > own {
                 bail!(
                     "undo the newer restore {} first; it also changed {}",
                     other.id,
@@ -1374,8 +1633,19 @@ pub fn discard_restore(
         record.state != RecordState::Discarded,
         "this restore was already discarded"
     );
-    // A session never deletes inside directories the caller does not own.
-    remove_tree_no_follow(&record.kept_root, confined_owner(scope, home)?)?;
+    // Recovery settled every interrupted record above; these still run.
+    ensure!(
+        !matches!(
+            record.state,
+            RecordState::Prepared | RecordState::Publishing
+        ),
+        "this restore is still in progress"
+    );
+    // Nothing is deleted inside a directory of another user than the owner
+    // of the kept tree, and no mount is entered.
+    let owner = kept_dir_owner(&record.kept_root, confined_owner(scope, home)?)?;
+    ensure_no_mounts(&[record.kept_root.as_path()])?;
+    remove_tree_no_follow(&record.kept_root, owner)?;
     record.state = RecordState::Discarded;
     record.kept_bytes = 0;
     save_record(&config.backup.state_dir, &mut record)?;
@@ -1397,29 +1667,40 @@ pub fn recover_interrupted_restores(config: &Config) -> Result<Vec<RestoreRecord
 }
 
 /// Reconcile records left behind by a crash or power loss. Every record file
-/// is scanned, not only the listed ones. Entries whose staged inode is live
-/// were published; whatever their staged path still holds is the previous
-/// version and is moved to the kept location.
+/// is scanned, not only the listed ones; records whose restore is still
+/// running hold their record lock and are skipped. Entries are settled by
+/// their staged paths (see [`settle_live_entries`]).
 fn recover_locked(config: &Config, _lock: &JournalLock) -> Result<Vec<RestoreRecord>> {
+    let state_dir = &config.backup.state_dir;
     let mut recovered = Vec::new();
-    let interrupted = scan_records(&config.backup.state_dir, |record| {
+    let interrupted = scan_records(state_dir, |record| {
         matches!(
             record.state,
             RecordState::Prepared | RecordState::Publishing
         )
     })?;
-    for mut record in interrupted {
-        // Kept trees belong to the owner of the directory that holds them.
-        let owner = parent_owner(&record.kept_root).ok();
+    for candidate in interrupted {
+        let Some(record_lock) = RecordLock::try_acquire(state_dir, &candidate.id)? else {
+            continue;
+        };
+        // Read it again under its lock: the restore may have just finished.
+        let mut record = load_record(state_dir, &candidate.id)?;
+        let owner = kept_dir_owner(&record.kept_root, None);
+        let remove_staging = |record: &RestoreRecord| {
+            if let Err(error) = remove_staging_no_follow(&record.staging) {
+                tracing::warn!(restore = %record.id, "failed to remove restore staging: {error:#}");
+            }
+        };
         match record.state {
+            // Nothing was exchanged: staging holds archived copies only.
             RecordState::Prepared => {
-                remove_tree_no_follow(&record.staging, None)?;
+                remove_staging(&record);
                 record.state = RecordState::Failed;
             }
             RecordState::Publishing => {
-                let settled = settle_live_entries(&mut record, owner);
+                let settled = settle_live_entries(&mut record, &owner);
                 if settled {
-                    remove_tree_no_follow(&record.staging, None)?;
+                    remove_staging(&record);
                 }
                 let published = record
                     .entries
@@ -1434,9 +1715,12 @@ fn recover_locked(config: &Config, _lock: &JournalLock) -> Result<Vec<RestoreRec
             _ => continue,
         }
         if record.state == RecordState::Failed {
-            let _ = remove_empty_tree_no_follow(&record.kept_root, owner);
+            if let Ok(owner) = owner {
+                let _ = remove_empty_tree_no_follow(&record.kept_root, owner);
+            }
         }
-        save_record(&config.backup.state_dir, &mut record)?;
+        save_record(state_dir, &mut record)?;
+        drop(record_lock);
         tracing::warn!(restore = %record.id, state = ?record.state, "reconciled an interrupted restore");
         recovered.push(record);
     }
@@ -1449,6 +1733,8 @@ thread_local! {
     /// Fail after the exchange at an entry, without moving the previous
     /// version or swapping back; `true` also occupies the kept path.
     static FAIL_KEEP_AT: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+    /// Fail every swap that takes back a step of a failed undo or redo.
+    static FAIL_SWAP_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

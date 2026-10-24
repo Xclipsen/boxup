@@ -1,12 +1,10 @@
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{self, File};
-use std::io;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, RenameFlags, openat, readlinkat, renameat2};
 use nix::sys::stat::{FileStat, Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
@@ -111,23 +109,12 @@ pub fn staging_root_for(
                 config.restore.staging_dir.display()
             )
         })?;
-    let configured_device = open_directory_no_follow(&config.restore.staging_dir)?
-        .metadata()?
-        .dev();
+    let configured_device = device_of_directory(&config.restore.staging_dir)?;
     let target_device = common_device(parents)?;
     if target_device == configured_device {
         return Ok(config.restore.staging_dir.clone());
     }
-    let filesystem_root = filesystem_root(&parents[0], target_device)?;
-    let root_metadata = fs::symlink_metadata(&filesystem_root)?;
-    ensure!(
-        root_metadata.is_dir()
-            && !root_metadata.file_type().is_symlink()
-            && root_metadata.uid() == 0
-            && root_metadata.mode() & 0o022 == 0,
-        "target filesystem root is not a root-owned non-writable directory: {}",
-        filesystem_root.display()
-    );
+    let filesystem_root = fallback_staging_parent(&parents[0], target_device)?;
     validate_id("host", &config.host.id)?;
     let fallback = filesystem_root.join(".boxup-restore").join(&config.host.id);
     for target in targets {
@@ -140,25 +127,70 @@ pub fn staging_root_for(
     create_directory_all_no_follow(&fallback, Mode::from_bits_truncate(0o700))?;
     let directory = open_directory_no_follow(&fallback)?;
     fchmod(&directory, Mode::from_bits_truncate(0o700))?;
-    let metadata = directory.metadata()?;
+    let metadata = fstat(&directory)?;
     ensure!(
-        metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o077 == 0,
+        is_directory(&metadata) && metadata.st_uid == 0 && metadata.st_mode & 0o077 == 0,
         "fallback restore staging is not root-owned mode 0700: {}",
         fallback.display()
     );
     Ok(fallback)
 }
 
-/// Highest ancestor of `path` that still belongs to `device`.
+/// Highest ancestor of `path` that still belongs to `device`. Device numbers
+/// separate btrfs subvolumes as well as filesystems, and a rename between two
+/// of them fails, so staging must share this root's device.
 pub fn filesystem_root(path: &Path, device: u64) -> Result<PathBuf> {
     let mut root = path.to_path_buf();
     while let Some(parent) = root.parent() {
-        if open_directory_no_follow(parent)?.metadata()?.dev() != device {
+        if device_of_directory(parent)? != device {
             break;
         }
         root = parent.to_path_buf();
     }
     Ok(root)
+}
+
+/// The top directory of the filesystem or btrfs subvolume of `parent`, which
+/// receives fallback staging. Only a root-owned directory that nobody else can
+/// write is safe for root-only staging.
+fn fallback_staging_parent(parent: &Path, device: u64) -> Result<PathBuf> {
+    let root = filesystem_root(parent, device)?;
+    let stat = directory_stat(&open_directory_no_follow(&root)?)?;
+    ensure!(
+        is_directory(&stat) && stat.st_uid == 0 && stat.st_mode & 0o022 == 0,
+        "{} is on a separate filesystem or btrfs subvolume whose top directory {} is not a \
+         root-owned, non-writable directory, so no restore staging can be created on it",
+        parent.display(),
+        root.display()
+    );
+    Ok(root)
+}
+
+/// Planning counterpart of [`staging_root_for`] for in-place restores: refuse
+/// targets for which no staging on their filesystem or btrfs subvolume can
+/// exist, without creating anything.
+pub fn ensure_staging_possible(config: &Config, parents: &[PathBuf]) -> Result<()> {
+    let target_device = common_device(parents)?;
+    if nearest_existing_device(&config.restore.staging_dir)? == target_device {
+        return Ok(());
+    }
+    fallback_staging_parent(&parents[0], target_device)
+        .context("in-place restores are not supported there; restore a copy instead")?;
+    Ok(())
+}
+
+/// Device of `path`, or of its nearest existing ancestor.
+fn nearest_existing_device(path: &Path) -> Result<u64> {
+    let mut candidate = path;
+    loop {
+        match device_of_directory(candidate) {
+            Ok(device) => return Ok(device),
+            Err(error) if is_not_found(&error) => {
+                candidate = candidate.parent().context("no existing ancestor")?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub fn device_of_directory(path: &Path) -> Result<u64> {
@@ -179,10 +211,19 @@ pub fn common_device(parents: &[PathBuf]) -> Result<u64> {
     target_device.context("restore has no target filesystem")
 }
 
-/// Test seam: owner and device reported per inode, so tests can simulate
-/// foreign directories and mount points without privileges.
+/// Test seam: owner, device and mount reported per inode, so tests can
+/// simulate foreign directories, btrfs subvolumes and mount points without
+/// privileges.
 #[cfg(test)]
-type FakeIdentities = std::collections::HashMap<u64, (Option<u32>, Option<u64>)>;
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FakeIdentity {
+    pub uid: Option<u32>,
+    pub device: Option<u64>,
+    pub mount: Option<u64>,
+}
+
+#[cfg(test)]
+type FakeIdentities = std::collections::HashMap<u64, FakeIdentity>;
 
 #[cfg(test)]
 thread_local! {
@@ -197,9 +238,9 @@ thread_local! {
 fn identity(mut stat: FileStat) -> FileStat {
     #[cfg(test)]
     FAKE_IDENTITY.with(|fake| {
-        if let Some((uid, device)) = fake.borrow().get(&stat.st_ino) {
-            stat.st_uid = uid.unwrap_or(stat.st_uid);
-            stat.st_dev = device.unwrap_or(stat.st_dev);
+        if let Some(fake) = fake.borrow().get(&stat.st_ino) {
+            stat.st_uid = fake.uid.unwrap_or(stat.st_uid);
+            stat.st_dev = fake.device.unwrap_or(stat.st_dev);
         }
     });
     stat
@@ -207,6 +248,56 @@ fn identity(mut stat: FileStat) -> FileStat {
 
 fn directory_stat(directory: &File) -> Result<FileStat> {
     Ok(identity(fstat(directory)?))
+}
+
+/// Mount identity of an open directory whose `fstat` is `stat`. Walks compare
+/// it instead of `st_dev`: btrfs subvolumes have their own device number
+/// without being mounts, while a bind mount shares the device of its source.
+#[cfg_attr(not(test), allow(unused_variables))]
+fn mount_id(directory: &File, stat: &FileStat) -> Result<u64> {
+    #[cfg(test)]
+    if let Some(mount) = FAKE_IDENTITY.with(|fake| fake.borrow().get(&stat.st_ino)?.mount) {
+        return Ok(mount);
+    }
+    match statx_mount_id(directory)? {
+        Some(mount) => Ok(mount),
+        None => fdinfo_mount_id(directory),
+    }
+}
+
+/// `statx(STATX_MNT_ID)`; `None` on kernels that do not report it (before 5.8).
+pub(crate) fn statx_mount_id(file: &File) -> Result<Option<u64>> {
+    let mut buffer = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: the descriptor is open, the path is an empty NUL-terminated
+    // string as required by AT_EMPTY_PATH, and the buffer is writable.
+    let result = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            buffer.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return match Errno::last() {
+            Errno::ENOSYS | Errno::EINVAL => Ok(None),
+            error => Err(anyhow!(error).context("failed to determine the mount of a directory")),
+        };
+    }
+    // SAFETY: statx succeeded and initialized the buffer.
+    let buffer = unsafe { buffer.assume_init() };
+    Ok((buffer.stx_mask & libc::STATX_MNT_ID != 0).then_some(buffer.stx_mnt_id))
+}
+
+/// The same mount ID from `/proc/self/fdinfo`, available since Linux 3.15.
+pub(crate) fn fdinfo_mount_id(file: &File) -> Result<u64> {
+    let text = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
+        .context("failed to determine the mount of a directory")?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|value| value.trim().parse().ok())
+        .context("the kernel reports no mount identity")
 }
 
 fn is_directory(stat: &FileStat) -> bool {
@@ -236,8 +327,9 @@ fn open_directory_at(directory: &File, name: &OsStr) -> nix::Result<File> {
     .map(File::from)
 }
 
-/// Names in a held directory, read through a fresh descriptor of it.
-fn directory_names(directory: &File) -> Result<Vec<OsString>> {
+/// Names in a held directory, read through a fresh descriptor of it; `None`
+/// when it holds more than `limit` entries.
+fn directory_names(directory: &File, limit: usize) -> Result<Option<Vec<OsString>>> {
     let fresh = openat(
         directory,
         ".",
@@ -260,20 +352,26 @@ fn directory_names(directory: &File) -> Result<Vec<OsString>> {
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
             break match Errno::last_raw() {
-                0 => Ok(()),
+                0 => Ok(true),
                 raw => Err(Errno::from_raw(raw)),
             };
         }
         // SAFETY: readdir returned a valid entry with a NUL-terminated name.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
         if name != b"." && name != b".." {
+            if names.len() == limit {
+                break Ok(false);
+            }
             names.push(OsStr::from_bytes(name).to_owned());
         }
     };
     // SAFETY: the stream is closed exactly once.
     unsafe { libc::closedir(stream) };
-    result?;
-    Ok(names)
+    Ok(result?.then_some(names))
+}
+
+fn is_empty_directory(directory: &File) -> Result<bool> {
+    Ok(directory_names(directory, 0)?.is_some())
 }
 
 fn ensure_owned_by(stat: &FileStat, required_owner: Option<u32>, path: &Path) -> Result<()> {
@@ -324,7 +422,7 @@ pub fn private_directory_chain(
         // Only a directory created here can change its owner; one swapped in
         // before it was opened must not hand anything over.
         ensure!(
-            metadata.st_uid == owner.0 || directory_names(&child)?.is_empty(),
+            metadata.st_uid == owner.0 || is_empty_directory(&child)?,
             "unsafe private directory below {}",
             base.display()
         );
@@ -397,6 +495,23 @@ impl<'a> EntryAt<'a> {
     pub fn read_link(&self) -> Result<OsString> {
         Ok(readlinkat(&self.parent, self.name)?)
     }
+
+    /// Flush the held parent directory, making a rename in it durable.
+    pub fn sync_parent(&self) -> Result<()> {
+        self.parent
+            .sync_all()
+            .with_context(|| format!("failed to flush the directory of {}", self.path.display()))
+    }
+}
+
+/// Flush the parents of renamed entries. The rename already happened, so a
+/// failure is only reported: callers must not mistake it for a failed rename.
+pub fn sync_renamed(entries: &[&EntryAt<'_>]) {
+    for entry in entries {
+        if let Err(error) = entry.sync_parent() {
+            tracing::warn!("{error:#}");
+        }
+    }
 }
 
 /// Rename between two held parents without following either leaf.
@@ -418,11 +533,16 @@ pub fn rename_at(source: &EntryAt<'_>, target: &EntryAt<'_>, flags: RenameFlags)
     })
 }
 
+/// Whether `path` exists, resolved like [`EntryAt`]: no symlink is followed at
+/// any level, and a symlink or file in the middle of the path is an error,
+/// not absence.
 pub fn exists_no_follow(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+    if path == Path::new("/") {
+        return Ok(true);
+    }
+    match EntryAt::open_if_present(path, None)? {
+        Some(entry) => Ok(entry.stat()?.is_some()),
+        None => Ok(false),
     }
 }
 
@@ -454,30 +574,37 @@ pub fn swap_entries(
         target.display()
     );
     let missing = |path: &Path| format!("the parent directory of {} is missing", path.display());
-    match (live_stat.is_some(), kept_stat.is_some()) {
-        (false, false) => Ok(()),
-        (true, true) => rename_at(
+    let (source, destination, flags) = match (live_stat.is_some(), kept_stat.is_some()) {
+        (false, false) => return Ok(()),
+        (true, true) => (
             kept_entry.as_ref().context("kept entry")?,
             live.as_ref().context("live entry")?,
             RenameFlags::RENAME_EXCHANGE,
         ),
-        (true, false) => rename_at(
+        (true, false) => (
             live.as_ref().context("live entry")?,
             kept_entry.as_ref().with_context(|| missing(kept))?,
             RenameFlags::RENAME_NOREPLACE,
         ),
-        (false, true) => rename_at(
+        (false, true) => (
             kept_entry.as_ref().context("kept entry")?,
             live.as_ref().with_context(|| missing(target))?,
             RenameFlags::RENAME_NOREPLACE,
         ),
-    }
+    };
+    rename_at(source, destination, flags)?;
+    sync_renamed(&[source, destination]);
+    Ok(())
 }
 
-/// Owner of the directory that holds `path`.
-pub fn parent_owner(path: &Path) -> Result<u32> {
+/// Owner of the directory that holds `path`; `None` when a component is absent.
+pub fn parent_owner(path: &Path) -> Result<Option<u32>> {
     let parent = path.parent().context("path has no parent")?;
-    Ok(directory_stat(&open_directory_no_follow(parent)?)?.st_uid)
+    match open_directory_no_follow(parent) {
+        Ok(directory) => Ok(Some(directory_stat(&directory)?.st_uid)),
+        Err(error) if is_not_found(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 enum Visit<'a> {
@@ -493,16 +620,43 @@ enum Visit<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
-    /// Fail on a directory of another owner or filesystem.
+    /// Fail on a directory of another owner or mount.
     Refuse,
     /// Do not enter such a directory.
     Skip,
 }
 
+/// Deepest directory level a walk enters; deeper trees are refused.
+pub(crate) const MAX_WALK_DEPTH: usize = if cfg!(test) { 200 } else { 4096 };
+/// Directory descriptors a walk holds at once. Ancestors further up are
+/// released and reopened through `..` when the walk returns to them.
+const HELD_LEVELS: usize = if cfg!(test) { 8 } else { 64 };
+/// Names a walk holds at once across all levels it is inside.
+pub(crate) const MAX_PENDING_NAMES: usize = if cfg!(test) { 2_000 } else { 1 << 20 };
+
+/// Reopen the parent of a held directory through `..`. It must still be the
+/// directory recorded by `identity`; otherwise the tree was moved meanwhile.
+fn reopen_parent(
+    directory: &File,
+    identity: (u64, u64),
+    path: impl Fn() -> PathBuf,
+) -> Result<File> {
+    let parent = open_directory_at(directory, OsStr::new(".."))
+        .with_context(|| format!("failed to return to {}", path().display()))?;
+    let stat = directory_stat(&parent)?;
+    ensure!(
+        (stat.st_dev, stat.st_ino) == identity,
+        "{} was moved while it was walked",
+        path().display()
+    );
+    Ok(parent)
+}
+
 /// Walk the tree `name` in `parent` without following links at any level:
-/// every directory is opened with `O_NOFOLLOW` relative to its held parent
-/// and stays open while its entries are visited. Directories must be on the
-/// filesystem of `parent` and, with `required_owner`, belong to that uid.
+/// every directory is opened with `O_NOFOLLOW` relative to its parent's
+/// descriptor. Directories must be on the mount of `parent` (btrfs subvolumes
+/// of that mount are entered) and, with `required_owner`, belong to that uid.
+/// Depth, held descriptors and names held in memory are bounded.
 fn walk_tree_at(
     parent: &File,
     name: &OsStr,
@@ -512,34 +666,12 @@ fn walk_tree_at(
     mut visit: impl FnMut(Visit<'_>) -> Result<()>,
 ) -> Result<()> {
     struct Level {
-        directory: File,
+        /// `None` while released; reopened before the walk returns here.
+        directory: Option<File>,
         name: OsString,
-        path: PathBuf,
+        identity: (u64, u64),
         names: std::vec::IntoIter<OsString>,
     }
-    let device = directory_stat(parent)?.st_dev;
-    let enter = |parent: &File, name: &OsStr, path: &Path| -> Result<Option<Level>> {
-        let directory = open_directory_at(parent, name)
-            .with_context(|| format!("refusing to follow {}", path.display()))?;
-        let stat = directory_stat(&directory)?;
-        let foreign = required_owner.is_some_and(|uid| stat.st_uid != uid);
-        if foreign || stat.st_dev != device {
-            return match boundary {
-                Boundary::Skip => Ok(None),
-                Boundary::Refuse if foreign => Err(ForeignOwner(path.display().to_string()).into()),
-                Boundary::Refuse => {
-                    bail!("refusing to enter another filesystem at {}", path.display())
-                }
-            };
-        }
-        let names = directory_names(&directory)?.into_iter();
-        Ok(Some(Level {
-            directory,
-            name: name.to_owned(),
-            path: path.to_path_buf(),
-            names,
-        }))
-    };
     let Some(stat) = stat_at(parent, name)? else {
         return Ok(());
     };
@@ -550,28 +682,110 @@ fn walk_tree_at(
             stat: &stat,
         });
     }
-    let mut stack: Vec<Level> = enter(parent, name, path)?.into_iter().collect();
+    let mount = mount_id(parent, &directory_stat(parent)?)?;
+    // Paths are only built for messages; levels keep their names alone.
+    let describe = |stack: &[Level], child: Option<&OsStr>| {
+        let mut described = path.to_path_buf();
+        for level in stack.iter().skip(1) {
+            described.push(&level.name);
+        }
+        if let Some(child) = child {
+            described.push(child);
+        }
+        described
+    };
+    let enter = |parent: &File,
+                 name: &OsStr,
+                 budget: usize,
+                 describe: &dyn Fn() -> PathBuf|
+     -> Result<Option<Level>> {
+        let directory = open_directory_at(parent, name)
+            .with_context(|| format!("refusing to follow {}", describe().display()))?;
+        let stat = directory_stat(&directory)?;
+        let foreign = required_owner.is_some_and(|uid| stat.st_uid != uid);
+        if foreign || mount_id(&directory, &stat)? != mount {
+            return match boundary {
+                Boundary::Skip => Ok(None),
+                Boundary::Refuse if foreign => {
+                    Err(ForeignOwner(describe().display().to_string()).into())
+                }
+                Boundary::Refuse => {
+                    bail!("refusing to enter the mount point {}", describe().display())
+                }
+            };
+        }
+        let names = directory_names(&directory, budget)?.with_context(|| {
+            format!(
+                "{} holds too many entries to be walked safely",
+                describe().display()
+            )
+        })?;
+        Ok(Some(Level {
+            directory: Some(directory),
+            name: name.to_owned(),
+            identity: (stat.st_dev, stat.st_ino),
+            names: names.into_iter(),
+        }))
+    };
+    let mut stack: Vec<Level> = Vec::new();
+    let mut pending = 0_usize;
+    if let Some(level) = enter(parent, name, MAX_PENDING_NAMES, &|| path.to_path_buf())? {
+        pending += level.names.len();
+        stack.push(level);
+    }
     while let Some(level) = stack.last_mut() {
         let Some(child) = level.names.next() else {
             let finished = stack.pop().context("walk stack is empty")?;
+            let directory = finished.directory.context("walk lost a directory")?;
+            if let Some(above) = stack.last_mut().filter(|above| above.directory.is_none()) {
+                let identity = above.identity;
+                let reopened = reopen_parent(&directory, identity, || describe(&stack, None))?;
+                if let Some(above) = stack.last_mut() {
+                    above.directory = Some(reopened);
+                }
+            }
+            drop(directory);
+            let holder = match stack.last() {
+                Some(level) => level.directory.as_ref().context("walk lost a directory")?,
+                None => parent,
+            };
             visit(Visit::Leave {
-                parent: stack.last().map_or(parent, |level| &level.directory),
+                parent: holder,
                 name: &finished.name,
             })?;
             continue;
         };
-        let child_path = level.path.join(&child);
-        let Some(stat) = stat_at(&level.directory, &child)? else {
+        pending -= 1;
+        let directory = stack
+            .last()
+            .and_then(|level| level.directory.as_ref())
+            .context("walk lost a directory")?;
+        let Some(stat) = stat_at(directory, &child)? else {
             continue;
         };
         if !is_directory(&stat) {
             visit(Visit::Entry {
-                parent: &level.directory,
+                parent: directory,
                 name: &child,
                 stat: &stat,
             })?;
-        } else if let Some(next) = enter(&level.directory, &child, &child_path)? {
+            continue;
+        }
+        ensure!(
+            stack.len() < MAX_WALK_DEPTH,
+            "{} is nested more than {MAX_WALK_DEPTH} directories deep",
+            describe(&stack, Some(&child)).display()
+        );
+        let budget = MAX_PENDING_NAMES - pending;
+        let next = enter(directory, &child, budget, &|| {
+            describe(&stack, Some(&child))
+        })?;
+        if let Some(next) = next {
+            pending += next.names.len();
             stack.push(next);
+            if let Some(released) = stack.len().checked_sub(HELD_LEVELS + 1) {
+                stack[released].directory = None;
+            }
         }
     }
     Ok(())
@@ -587,12 +801,28 @@ fn ignore_absent(result: nix::Result<()>) -> nix::Result<()> {
 /// Remove a tree without following symlinks at any level; absent paths are
 /// ignored. Entries are removed with `unlinkat` through held directory
 /// descriptors. The whole tree is checked first and nothing is removed when
-/// a directory is on another filesystem or, with `required_dir_owner`, the
-/// parent or any directory belongs to another uid.
+/// a directory is on another mount or, with `required_dir_owner`, the parent
+/// or any directory belongs to another uid.
 pub fn remove_tree_no_follow(path: &Path, required_dir_owner: Option<u32>) -> Result<()> {
     let Some(entry) = EntryAt::open_if_present(path, required_dir_owner)? else {
         return Ok(());
     };
+    remove_tree_at(&entry, path, required_dir_owner)
+}
+
+/// Remove a restore staging tree like [`remove_tree_no_follow`]. Staged trees
+/// keep their archived owners, so only the staging area must belong to this
+/// process's user: the directory that holds `path` and `path` itself.
+pub fn remove_staging_no_follow(path: &Path) -> Result<()> {
+    let effective = Some(Uid::effective().as_raw());
+    let Some(entry) = EntryAt::open_if_present(path, effective)? else {
+        return Ok(());
+    };
+    entry.ensure_owner(entry.stat()?.as_ref(), effective)?;
+    remove_tree_at(&entry, path, None)
+}
+
+fn remove_tree_at(entry: &EntryAt<'_>, path: &Path, required_dir_owner: Option<u32>) -> Result<()> {
     let (parent, name) = (&entry.parent, entry.name);
     walk_tree_at(
         parent,
@@ -660,8 +890,8 @@ pub fn remove_empty_tree_no_follow(path: &Path, required_dir_owner: Option<u32>)
 }
 
 /// Total regular-file bytes of a tree, walked like [`remove_tree_no_follow`].
-/// Directories on another filesystem or, with `required_dir_owner`, of
-/// another owner are not entered.
+/// Directories on another mount or, with `required_dir_owner`, of another
+/// owner are not entered.
 pub fn tree_bytes(path: &Path, required_dir_owner: Option<u32>) -> Result<u64> {
     let Some(entry) = EntryAt::open_if_present(path, None)? else {
         return Ok(0);
