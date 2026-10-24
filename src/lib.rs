@@ -1,13 +1,16 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod audit;
 pub mod backend;
 pub mod borg;
 pub mod config;
+pub mod doctor;
 pub mod domain;
 pub mod index;
 pub mod jobs;
 pub mod restore;
 pub mod setup;
+pub mod system;
 pub mod ui;
 
 pub use backend::{Backend, DiffStream, FileStream};

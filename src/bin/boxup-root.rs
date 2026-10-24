@@ -67,6 +67,16 @@ enum Operation {
         #[arg(required = true)]
         paths: Vec<String>,
     },
+    /// Read-only comparison of backup sources with the live mount table.
+    AuditSources {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only health checks; exits non-zero when a check reports an error.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -93,6 +103,13 @@ async fn run() -> Result<()> {
     let config_path = validate_root_config(&cli.config)?;
     let config = Config::load(&config_path)?;
     config.validate_system_profile(&config_path)?;
+    // Reports inspect credential metadata themselves instead of refusing to run.
+    if matches!(
+        &cli.operation,
+        Operation::AuditSources { .. } | Operation::Doctor { .. }
+    ) {
+        return run_report(&config, &config_path, &cli.operation).await;
+    }
     if matches!(&cli.operation, Operation::IndexCompact) {
         let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Exclusive)?;
         let stats = Index::compact_local(config.index.path.clone()).await?;
@@ -310,6 +327,52 @@ async fn run() -> Result<()> {
             boxup::restore::restore_overwrite_root(&backend, &config, &snapshot, &paths).await?;
         }
         Operation::Prepare | Operation::ValidateConfig | Operation::PrintSchedule => unreachable!(),
+        Operation::AuditSources { .. } | Operation::Doctor { .. } => {
+            unreachable!("read-only reports are handled before credential validation")
+        }
+    }
+    Ok(())
+}
+
+/// Never contacts the repository and never reads secret file contents.
+async fn run_report(config: &Config, config_path: &Path, operation: &Operation) -> Result<()> {
+    let audit = boxup::audit::audit_current(config);
+    match operation {
+        Operation::AuditSources { json } => {
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&audit)?);
+            } else {
+                print!("{}", boxup::audit::render_text(&audit));
+            }
+        }
+        Operation::Doctor { json } => {
+            let report = boxup::doctor::run_doctor(&boxup::doctor::DoctorInput {
+                host: &config.host.id,
+                repository_location: &config.repository.location,
+                index_path: &config.index.path,
+                state_dir: &config.backup.state_dir,
+                due_hours: config.schedule.due_hours,
+                backup_timer: boxup::doctor::backup_timer_enabled(&config.host.id).await,
+                profile: Some(boxup::doctor::ProfileInput {
+                    config,
+                    credential_owner: 0,
+                    audit: &audit,
+                }),
+                system_profile: Some(config_path),
+                now: boxup::domain::utc_now(),
+            });
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", boxup::doctor::render_text(&report));
+            }
+            std::io::stdout().flush()?;
+            if report.has_errors() {
+                // The report itself explains the errors; signal them by status only.
+                std::process::exit(1);
+            }
+        }
+        _ => unreachable!("only read-only reports are dispatched here"),
     }
     Ok(())
 }
@@ -544,6 +607,38 @@ mod tests {
         };
         assert_eq!(snapshot, "desktop-archive");
         assert_eq!(paths, ["-literal"]);
+    }
+
+    #[test]
+    fn read_only_reports_are_fixed_operations() {
+        for (operation, expected_json) in [("audit-sources", true), ("doctor", false)] {
+            let mut args = vec![
+                "boxup-root",
+                "--config",
+                "/etc/boxup/desktop.toml",
+                operation,
+            ];
+            if expected_json {
+                args.push("--json");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.operation {
+                Operation::AuditSources { json } | Operation::Doctor { json } => {
+                    assert_eq!(json, expected_json)
+                }
+                _ => panic!("{operation} was not parsed as a report"),
+            }
+        }
+        assert!(
+            Cli::try_parse_from([
+                "boxup-root",
+                "--config",
+                "/etc/boxup/desktop.toml",
+                "doctor",
+                "/etc/shadow",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
