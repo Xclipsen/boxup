@@ -154,9 +154,10 @@ pub fn run_doctor(input: &DoctorInput<'_>) -> DoctorReport {
                 title: "Restore rehearsal",
                 max_age_days: REHEARSAL_MAX_AGE_DAYS,
                 missing: "No restore rehearsal has been recorded",
-                hint:
-                    "Rehearse a restore of representative files (see Rehearsal in docs/RESTORE.md)"
-                        .into(),
+                hint: format!(
+                    "Run 'boxup rehearse' or enable boxup-rehearse@{}.timer",
+                    input.host
+                ),
             },
             |history| (&history.rehearsal_latest, &history.rehearsal_success),
         ),
@@ -696,7 +697,7 @@ fn restore_records_check(input: &DoctorInput<'_>) -> DoctorCheck {
         }
     }
     let hint = Some(
-        "Inspect the restore history, let Boxup reconcile interrupted records, and verify the affected paths before restoring again"
+        "Run 'boxup restores' to reconcile interrupted records, then verify the affected paths before restoring again"
             .into(),
     );
     if publishing > 0 {
@@ -742,7 +743,7 @@ fn recovery_bundle_check(input: &DoctorInput<'_>) -> DoctorCheck {
     let id = "recovery_bundle";
     let title = "Recovery bundle";
     let hint = Some(
-        "Create and verify an encrypted recovery bundle for at least two independent recipients and store it outside the repository"
+        "Run 'boxup recovery bundle create' for at least two independent recipients, verify it with each identity and store it outside the repository"
             .into(),
     );
     let path = input.state_dir.join("recovery-bundle.json");

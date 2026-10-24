@@ -377,6 +377,11 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
                 &self.config.backup.state_dir.join("last-success.json"),
                 false,
             ),
+            // Plaintext recovery material while a bundle is being built.
+            (
+                &self.config.backup.state_dir.join(crate::recovery::WORK_DIR),
+                true,
+            ),
         ] {
             add_internal_exclude(&mut excludes, path, prefix)?;
         }

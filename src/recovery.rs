@@ -41,7 +41,7 @@ pub const MANIFEST_VERSION: u32 = 1;
 /// Independent recipients required for every bundle.
 pub const MIN_RECIPIENTS: usize = 2;
 
-const WORK_DIR: &str = "recovery-work";
+pub(crate) const WORK_DIR: &str = "recovery-work";
 const AGE: &str = "/usr/bin/age";
 const TAR: &str = "/usr/bin/tar";
 const SHA256SUM: &str = "/usr/bin/sha256sum";
