@@ -364,9 +364,19 @@ async fn failure_after_a_published_entry_reverts_the_whole_restore() {
     );
 }
 
-#[tokio::test]
-async fn interrupted_publication_is_reconciled_and_can_be_undone() {
-    let fixture = fixture();
+fn exchange(first: &Path, second: &Path) {
+    rename_at(
+        &EntryAt::open(first, None).unwrap(),
+        &EntryAt::open(second, None).unwrap(),
+        RenameFlags::RENAME_EXCHANGE,
+    )
+    .unwrap();
+}
+
+/// A record of a publication that crashed right after the exchange of
+/// `settings.json` and before the previous version was kept. `previous` is
+/// what the record claims was live before.
+fn crashed_publication(fixture: &Fixture, previous: EntryKind) -> RestoreRecord {
     let target = fixture.home.path.join("settings.json");
     fs::write(&target, "previous").unwrap();
     let staging = fixture.config.restore.staging_dir.join("inplace-crashed");
@@ -374,13 +384,12 @@ async fn interrupted_publication_is_reconciled_and_can_be_undone() {
     let staged = staging.join("settings.json");
     fs::write(&staged, "restored").unwrap();
     let staged_metadata = fs::symlink_metadata(&staged).unwrap();
-    // Simulate a crash right after the exchange and before the kept move.
-    rename_exchange(&staged, &target).unwrap();
+    exchange(&staged, &target);
     let kept_root = fixture.home.restored_root("test").join("before-crash");
     fs::create_dir_all(&kept_root).unwrap();
     let kept = kept_root.join(path_of(&target));
     fs::create_dir_all(kept.parent().unwrap()).unwrap();
-    let mut record = RestoreRecord {
+    let record = RestoreRecord {
         version: RECORD_VERSION,
         id: "20261024T000000Z-crash".into(),
         host: "test".into(),
@@ -394,16 +403,16 @@ async fn interrupted_publication_is_reconciled_and_can_be_undone() {
         state: RecordState::Publishing,
         files: 1,
         bytes: 8,
-        kept_root: kept_root.clone(),
-        staging: staging.clone(),
+        kept_root,
+        staging,
         kept_bytes: 0,
         entries: vec![RecordEntry {
             archive_path: path_of(&target),
-            target: target.clone(),
-            kept: kept.clone(),
-            staged: staged.clone(),
+            target,
+            kept,
+            staged,
             staged_inode: (staged_metadata.dev(), staged_metadata.ino()),
-            previous: EntryKind::File,
+            previous,
             state: EntryState::Pending,
         }],
     };
@@ -412,7 +421,18 @@ async fn interrupted_publication_is_reconciled_and_can_be_undone() {
     ))
     .unwrap();
     crate::restore::journal::create_record(&fixture.config.backup.state_dir, &record).unwrap();
-    record.state = RecordState::Publishing;
+    record
+}
+
+#[tokio::test]
+async fn interrupted_publication_is_reconciled_and_can_be_undone() {
+    let fixture = fixture();
+    let record = crashed_publication(&fixture, EntryKind::File);
+    let (target, kept, staging) = (
+        record.entries[0].target.clone(),
+        record.entries[0].kept.clone(),
+        record.staging.clone(),
+    );
 
     let recovered = recover_interrupted_restores(&fixture.config).unwrap();
     assert_eq!(recovered.len(), 1);
@@ -775,4 +795,569 @@ fn restored_root_is_created_privately_without_following_links() {
     symlink(&outside, other.home.path.join("Restored")).unwrap();
     assert!(other.home.prepare_restored_root("test").is_err());
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+/// Simulated owners, devices and mount table for this test thread; cleared
+/// on drop. Tests run unprivileged and cannot create the real thing.
+struct Seams;
+
+impl Seams {
+    fn identity(&self, path: &Path, uid: Option<u32>, device: Option<u64>) {
+        let inode = fs::symlink_metadata(path).unwrap().ino();
+        crate::restore::fsops::FAKE_IDENTITY.with(|fake| {
+            fake.borrow_mut().insert(inode, (uid, device));
+        });
+    }
+
+    fn owner(&self, path: &Path, uid: u32) {
+        self.identity(path, Some(uid), None);
+    }
+
+    fn device(&self, path: &Path, device: u64) {
+        self.identity(path, None, Some(device));
+    }
+
+    fn mountinfo(&self, text: &str) {
+        crate::restore::fsops::FAKE_MOUNTINFO.with(|fake| {
+            *fake.borrow_mut() = Some(text.as_bytes().to_vec());
+        });
+    }
+}
+
+impl Drop for Seams {
+    fn drop(&mut self) {
+        crate::restore::fsops::FAKE_IDENTITY.with(|fake| fake.borrow_mut().clear());
+        crate::restore::fsops::FAKE_MOUNTINFO.with(|fake| *fake.borrow_mut() = None);
+    }
+}
+
+fn is_foreign_owner(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::restore::ForeignOwner>()
+        .is_some()
+}
+
+fn swap(fixture: &Fixture, id: &str, desired: RecordState) -> Result<RestoreRecord> {
+    swap_restore(
+        &fixture.config,
+        id,
+        desired,
+        RestoreScope::Session,
+        fixture.home.uid,
+        Some(&fixture.home),
+    )
+}
+
+#[test]
+fn symlinked_ancestors_never_redirect_removal_or_counting() {
+    let fixture = fixture();
+    let uid = fixture.home.uid;
+    let outside = fixture.root.join("outside");
+    fs::create_dir_all(outside.join("victim")).unwrap();
+    fs::write(outside.join("victim/file"), "outside").unwrap();
+    let kept = fixture.home.path.join("kept");
+    fs::create_dir(&kept).unwrap();
+    symlink(&outside, kept.join("link")).unwrap();
+    let through_link = kept.join("link/victim");
+
+    for owner in [None, Some(uid)] {
+        assert!(remove_tree_no_follow(&through_link.join("file"), owner).is_err());
+        assert!(remove_tree_no_follow(&through_link, owner).is_err());
+        assert!(remove_empty_tree_no_follow(&through_link, owner).is_err());
+        assert!(tree_bytes(&through_link, owner).is_err());
+    }
+    assert_eq!(read(&outside.join("victim/file")), "outside");
+
+    // Removing the tree that holds the link removes only the link.
+    fs::write(kept.join("own"), "own").unwrap();
+    assert_eq!(tree_bytes(&kept, Some(uid)).unwrap(), 3);
+    remove_tree_no_follow(&kept, Some(uid)).unwrap();
+    assert!(!kept.exists());
+    assert_eq!(read(&outside.join("victim/file")), "outside");
+}
+
+#[tokio::test]
+async fn discard_removes_links_in_kept_versions_without_following_them() {
+    let fixture = fixture();
+    let hypr = fixture.home.path.join(".config/hypr");
+    fs::create_dir_all(&hypr).unwrap();
+    fs::write(hypr.join("hyprland.conf"), "current").unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(
+        &hypr.join("hyprland.conf"),
+        FakeEntry::File(b"archived".to_vec()),
+    );
+    let record = restore_in_place(
+        &archive,
+        &fixture.config,
+        &request(&fixture, &[&hypr], RestoreScope::Session),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    // The owner replaces an ancestor inside the kept tree by a link to a
+    // directory outside the home with the same layout.
+    let outside = fixture.root.join("outside");
+    fs::create_dir_all(outside.join("hypr")).unwrap();
+    fs::write(outside.join("hypr/hyprland.conf"), "outside").unwrap();
+    let kept_config = record.entries[0].kept.parent().unwrap();
+    fs::remove_dir_all(kept_config).unwrap();
+    symlink(&outside, kept_config).unwrap();
+
+    let discarded = discard_restore(
+        &fixture.config,
+        &record.id,
+        RestoreScope::Session,
+        fixture.home.uid,
+        Some(&fixture.home),
+    )
+    .unwrap();
+    assert_eq!(discarded.state, RecordState::Discarded);
+    assert!(!record.kept_root.exists());
+    assert_eq!(read(&outside.join("hypr/hyprland.conf")), "outside");
+    assert_eq!(read(&hypr.join("hyprland.conf")), "archived");
+}
+
+#[tokio::test]
+async fn session_discard_refuses_kept_directories_of_another_owner() {
+    let fixture = fixture();
+    let app = fixture.home.path.join(".config/app");
+    fs::create_dir_all(app.join("nested")).unwrap();
+    fs::write(app.join("a.conf"), "current a").unwrap();
+    fs::write(app.join("nested/b.conf"), "current b").unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(&app.join("a.conf"), FakeEntry::File(b"archived".to_vec()));
+    let record = restore_in_place(
+        &archive,
+        &fixture.config,
+        &request(&fixture, &[&app], RestoreScope::Session),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let kept = record.entries[0].kept.clone();
+
+    let seams = Seams;
+    seams.owner(&kept.join("nested"), fixture.home.uid + 1);
+    let error = discard_restore(
+        &fixture.config,
+        &record.id,
+        RestoreScope::Session,
+        fixture.home.uid,
+        Some(&fixture.home),
+    )
+    .unwrap_err();
+    assert!(is_foreign_owner(&error), "{error:#}");
+    assert_eq!(read(&kept.join("a.conf")), "current a");
+    assert_eq!(read(&kept.join("nested/b.conf")), "current b");
+    assert_eq!(
+        list_restores(&fixture.config, None).unwrap()[0].state,
+        RecordState::Applied
+    );
+
+    discard_restore(&fixture.config, &record.id, RestoreScope::Admin, 0, None).unwrap();
+    assert!(!record.kept_root.exists());
+}
+
+#[tokio::test]
+async fn session_restores_require_owned_live_parents_and_targets() {
+    let fixture = fixture();
+    let config_dir = fixture.home.path.join(".config");
+    let hypr = config_dir.join("hypr");
+    fs::create_dir_all(&hypr).unwrap();
+    fs::write(hypr.join("hyprland.conf"), "current").unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(
+        &hypr.join("hyprland.conf"),
+        FakeEntry::File(b"archived".to_vec()),
+    );
+    let stranger = fixture.home.uid + 1;
+    let session = request(&fixture, &[&hypr], RestoreScope::Session);
+
+    for foreign in [&config_dir, &hypr] {
+        let seams = Seams;
+        seams.owner(foreign, stranger);
+        let error = plan_in_place(&archive, &fixture.config, &session)
+            .await
+            .unwrap_err();
+        assert!(is_foreign_owner(&error), "{error:#}");
+        let error = restore_in_place(&archive, &fixture.config, &session, |_| {})
+            .await
+            .unwrap_err();
+        assert!(is_foreign_owner(&error), "{error:#}");
+        plan_in_place(
+            &archive,
+            &fixture.config,
+            &request(&fixture, &[&hypr], RestoreScope::Admin),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(extractions(&archive), 0);
+    assert_eq!(read(&hypr.join("hyprland.conf")), "current");
+
+    let record = restore_in_place(&archive, &fixture.config, &session, |_| {})
+        .await
+        .unwrap();
+    let seams = Seams;
+    seams.owner(record.entries[0].kept.parent().unwrap(), stranger);
+    let error = swap(&fixture, &record.id, RecordState::Undone).unwrap_err();
+    assert!(is_foreign_owner(&error), "{error:#}");
+    assert_eq!(read(&hypr.join("hyprland.conf")), "archived");
+    drop(seams);
+    swap(&fixture, &record.id, RecordState::Undone).unwrap();
+    assert_eq!(read(&hypr.join("hyprland.conf")), "current");
+}
+
+#[test]
+fn private_directory_chain_adopts_only_directories_of_the_owner() {
+    let fixture = fixture();
+    let (uid, gid) = (fixture.home.uid, fixture.home.gid);
+    let existing = fixture.home.path.join("Restored");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
+    let seams = Seams;
+    for foreign in [0, uid + 1] {
+        seams.owner(&existing, foreign);
+        assert!(
+            private_directory_chain(&fixture.home.path, &["Restored", "Boxup"], (uid, gid))
+                .is_err()
+        );
+        assert!(!existing.join("Boxup").exists());
+    }
+    // A root-owned directory is adopted only for root.
+    seams.owner(&existing, 0);
+    private_directory_chain(&fixture.home.path, &["Restored"], (0, gid)).unwrap();
+    drop(seams);
+    private_directory_chain(&fixture.home.path, &["Restored", "Boxup"], (uid, gid)).unwrap();
+}
+
+#[test]
+fn recovery_scans_every_record_beyond_the_listing_limit() {
+    let fixture = fixture();
+    let state = &fixture.config.backup.state_dir;
+    let directory = crate::restore::journal::records_dir(state);
+    fs::create_dir_all(&directory).unwrap();
+    let staging = fixture.config.restore.staging_dir.join("inplace-old");
+    fs::create_dir_all(&staging).unwrap();
+    let kept_root = fixture.home.restored_root("test").join("before-old");
+    fs::create_dir_all(&kept_root).unwrap();
+    let write = |id: String, state: RecordState| {
+        let record = RestoreRecord {
+            version: RECORD_VERSION,
+            id: id.clone(),
+            host: "test".into(),
+            requested_by: fixture.home.uid,
+            created_at: utc_now(),
+            updated_at: utc_now(),
+            snapshot: "test-archive".into(),
+            snapshot_id: "a".repeat(64),
+            item: None,
+            label: None,
+            state,
+            files: 0,
+            bytes: 0,
+            kept_root: kept_root.clone(),
+            staging: staging.clone(),
+            kept_bytes: 0,
+            entries: Vec::new(),
+        };
+        let path = directory.join(format!("{id}.json"));
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write("20200101T000000Z-old".into(), RecordState::Prepared);
+    for index in 0..600 {
+        write(
+            format!("20261024T000000Z-n{index:04}"),
+            RecordState::Applied,
+        );
+    }
+    let listed = list_records(state).unwrap();
+    assert_eq!(listed.len(), 500);
+    assert!(
+        listed
+            .iter()
+            .all(|record| record.id != "20200101T000000Z-old")
+    );
+
+    let recovered = recover_interrupted_restores(&fixture.config).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].id, "20200101T000000Z-old");
+    assert_eq!(recovered[0].state, RecordState::Failed);
+    assert!(!staging.exists());
+    // The empty kept directory of a restore that never published is removed.
+    assert!(!kept_root.exists());
+}
+
+#[tokio::test]
+async fn overlapping_restores_are_undone_and_redone_newest_first() {
+    let fixture = fixture();
+    let notes = fixture.home.path.join("notes");
+    let file = notes.join("todo.txt");
+    fs::create_dir(&notes).unwrap();
+    fs::write(&file, "original").unwrap();
+    let archive = |content: &[u8]| {
+        let mut archive = FakeArchive::new();
+        archive.add(&file, FakeEntry::File(content.to_vec()));
+        archive
+    };
+    // A directory restore, then a restore of a file inside it.
+    let first = restore_in_place(
+        &archive(b"first"),
+        &fixture.config,
+        &request(&fixture, &[&notes], RestoreScope::Session),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let second = restore_in_place(
+        &archive(b"second"),
+        &fixture.config,
+        &request(&fixture, &[&file], RestoreScope::Session),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(read(&file), "second");
+
+    let error = swap(&fixture, &first.id, RecordState::Undone).unwrap_err();
+    assert!(
+        format!("{error:#}").contains(&format!("undo the newer restore {} first", second.id)),
+        "{error:#}"
+    );
+    assert_eq!(read(&file), "second");
+    let undone = swap(&fixture, &second.id, RecordState::Undone).unwrap();
+    assert_eq!(undone.kept_bytes, "second".len() as u64);
+    assert_eq!(read(&file), "first");
+    swap(&fixture, &first.id, RecordState::Undone).unwrap();
+    assert_eq!(read(&file), "original");
+
+    // Redo follows the same order.
+    swap(&fixture, &second.id, RecordState::Applied).unwrap();
+    assert!(swap(&fixture, &first.id, RecordState::Applied).is_err());
+    assert_eq!(read(&file), "second");
+    swap(&fixture, &second.id, RecordState::Undone).unwrap();
+    swap(&fixture, &first.id, RecordState::Applied).unwrap();
+    assert_eq!(read(&file), "first");
+}
+
+#[tokio::test]
+async fn mount_points_in_live_targets_are_refused_and_never_crossed() {
+    let fixture = fixture();
+    let data = fixture.home.path.join("my data");
+    fs::create_dir_all(data.join("mnt")).unwrap();
+    fs::write(data.join("mnt/file"), "mounted").unwrap();
+    fs::write(data.join("top"), "top").unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(&data.join("file"), FakeEntry::File(b"archived".to_vec()));
+    let seams = Seams;
+    let mount_point = data.join("mnt").display().to_string().replace(' ', "\\040");
+    seams.mountinfo(&format!(
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n36 1 0:40 / {mount_point} rw - fuse.x x rw\n"
+    ));
+    for scope in [RestoreScope::Session, RestoreScope::Admin] {
+        let request = request(&fixture, &[&data], scope);
+        let error = plan_in_place(&archive, &fixture.config, &request)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("mount point"), "{error:#}");
+        assert!(
+            restore_in_place(&archive, &fixture.config, &request, |_| {})
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(extractions(&archive), 0);
+
+    // Removal and counting never enter another filesystem.
+    seams.device(&data.join("mnt"), u64::MAX);
+    assert_eq!(tree_bytes(&data, None).unwrap(), 3);
+    let error = remove_tree_no_follow(&data, None).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another filesystem"),
+        "{error:#}"
+    );
+    assert_eq!(read(&data.join("mnt/file")), "mounted");
+    assert_eq!(read(&data.join("top")), "top");
+}
+
+#[tokio::test]
+async fn recovery_keeps_a_previous_version_the_record_did_not_expect() {
+    let fixture = fixture();
+    let record = crashed_publication(&fixture, EntryKind::Absent);
+    let recovered = recover_interrupted_restores(&fixture.config).unwrap();
+    assert_eq!(recovered[0].state, RecordState::Partial);
+    assert_eq!(read(&record.entries[0].target), "restored");
+    assert_eq!(read(&record.entries[0].kept), "previous");
+    assert!(!record.staging.exists());
+}
+
+#[tokio::test]
+async fn a_target_created_during_extraction_is_kept() {
+    let fixture = fixture();
+    let file = fixture.home.path.join("notes.txt");
+    let mut archive = FakeArchive::new();
+    archive.add(&file, FakeEntry::File(b"archived".to_vec()));
+    let record = restore_in_place(
+        &archive,
+        &fixture.config,
+        &request(&fixture, &[&file], RestoreScope::Session),
+        |progress| {
+            if progress.phase == RestorePhase::Extracting && !file.exists() {
+                fs::write(&file, "written by an app").unwrap();
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(record.entries[0].previous, EntryKind::File);
+    assert_eq!(read(&file), "archived");
+    assert_eq!(read(&record.entries[0].kept), "written by an app");
+}
+
+#[tokio::test]
+async fn undo_and_redo_refuse_a_deleted_kept_version() {
+    let fixture = fixture();
+    let file = fixture.home.path.join("notes.txt");
+    fs::write(&file, "current").unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(&file, FakeEntry::File(b"archived".to_vec()));
+    let record = restore_in_place(
+        &archive,
+        &fixture.config,
+        &request(&fixture, &[&file], RestoreScope::Session),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let kept = &record.entries[0].kept;
+
+    fs::remove_file(kept).unwrap();
+    let error = swap(&fixture, &record.id, RecordState::Undone).unwrap_err();
+    assert!(format!("{error:#}").contains("is missing"), "{error:#}");
+    assert_eq!(read(&file), "archived");
+
+    fs::write(kept, "current").unwrap();
+    swap(&fixture, &record.id, RecordState::Undone).unwrap();
+    assert_eq!(read(&file), "current");
+    fs::remove_file(kept).unwrap();
+    assert!(swap(&fixture, &record.id, RecordState::Applied).is_err());
+    assert_eq!(read(&file), "current");
+}
+
+#[tokio::test]
+async fn a_failed_swap_back_never_loses_the_previous_version() {
+    let fixture = fixture();
+    let file = fixture.home.path.join("notes.txt");
+    fs::write(&file, "current").unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(&file, FakeEntry::File(b"archived".to_vec()));
+    let session = request(&fixture, &[&file], RestoreScope::Session);
+
+    // The previous version is still kept and swapped back.
+    FAIL_KEEP_AT.with(|cell| cell.set(Some((0, false))));
+    let result = restore_in_place(&archive, &fixture.config, &session, |_| {}).await;
+    FAIL_KEEP_AT.with(|cell| cell.set(None));
+    assert!(result.is_err());
+    assert_eq!(read(&file), "current");
+    let record = &list_restores(&fixture.config, None).unwrap()[0];
+    assert_eq!(record.state, RecordState::Failed);
+    assert!(!record.staging.exists());
+    assert!(!record.kept_root.exists());
+
+    // When it cannot be kept, it stays in staging and the restore is partial.
+    FAIL_KEEP_AT.with(|cell| cell.set(Some((0, true))));
+    let result = restore_in_place(&archive, &fixture.config, &session, |_| {}).await;
+    FAIL_KEEP_AT.with(|cell| cell.set(None));
+    let error = result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("recorded as partial"),
+        "{error:#}"
+    );
+    assert_eq!(read(&file), "archived");
+    let record = &list_restores(&fixture.config, None).unwrap()[0];
+    assert_eq!(record.state, RecordState::Partial);
+    assert_eq!(read(&record.entries[0].staged), "current");
+}
+
+#[test]
+fn history_operations_fail_fast_while_the_journal_is_busy() {
+    let fixture = fixture();
+    let _held = JournalLock::acquire(&fixture.config.backup.state_dir).unwrap();
+    let error = list_restores(&fixture.config, None).unwrap_err();
+    assert_eq!(crate::ui::classify_error(&error), "busy", "{error:#}");
+}
+
+#[tokio::test]
+async fn session_plans_refuse_targets_whose_versions_cannot_stay_in_the_home() {
+    let fixture = fixture();
+    let mounted = fixture.home.path.join("mounted");
+    fs::create_dir(&mounted).unwrap();
+    let file = mounted.join("notes.txt");
+    fs::write(&file, "current").unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(&file, FakeEntry::File(b"archived".to_vec()));
+    let seams = Seams;
+    seams.device(&mounted, u64::MAX);
+    let error = plan_in_place(
+        &archive,
+        &fixture.config,
+        &request(&fixture, &[&file], RestoreScope::Session),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        crate::ui::classify_error(&error),
+        "admin_required",
+        "{error:#}"
+    );
+}
+
+#[tokio::test]
+async fn one_restore_publishes_a_bounded_number_of_paths() {
+    let mut fixture = fixture();
+    fixture.config.restore.max_files = 10_000;
+    let mut archive = FakeArchive::new();
+    let files: Vec<PathBuf> = (0..=MAX_RECORD_ENTRIES)
+        .map(|index| fixture.home.path.join(format!("file-{index}")))
+        .collect();
+    for file in &files {
+        archive.add(file, FakeEntry::File(b"x".to_vec()));
+    }
+    let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+    let error = plan_in_place(
+        &archive,
+        &fixture.config,
+        &request(&fixture, &paths, RestoreScope::Session),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("at most"), "{error:#}");
+}
+
+#[tokio::test]
+async fn a_reused_record_id_is_refused_before_anything_is_created() {
+    let fixture = fixture();
+    let file = fixture.home.path.join("notes.txt");
+    fs::write(&file, "current").unwrap();
+    let mut archive = FakeArchive::new();
+    archive.add(&file, FakeEntry::File(b"archived".to_vec()));
+    let directory = crate::restore::journal::records_dir(&fixture.config.backup.state_dir);
+    fs::create_dir_all(&directory).unwrap();
+    let now = utc_now();
+    for offset in 0..3 {
+        let second = now + chrono::Duration::seconds(offset);
+        let id = format!("{}-dup", second.format("%Y%m%dT%H%M%SZ"));
+        fs::write(directory.join(format!("{id}.json")), "{}").unwrap();
+    }
+    let mut seeded = request(&fixture, &[&file], RestoreScope::Session);
+    seeded.record_seed = Some("dup".into());
+    let error = restore_in_place(&archive, &fixture.config, &seeded, |_| {})
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("already exists"), "{error:#}");
+    assert_eq!(extractions(&archive), 0);
+    assert!(!fixture.home.restored_root("test").exists());
+    assert_eq!(read(&file), "current");
 }

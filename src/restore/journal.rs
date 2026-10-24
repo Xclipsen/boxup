@@ -7,9 +7,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
+use nix::sys::stat::{FileStat, SFlag};
 use serde::{Deserialize, Serialize};
 
 use super::fsops::create_directory_all_no_follow;
@@ -18,7 +20,12 @@ use crate::domain::utc_now;
 
 pub const RECORD_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
+/// Published paths per restore; keeps records well below `MAX_RECORD_BYTES`.
+pub const MAX_RECORD_ENTRIES: usize = 1000;
 const MAX_LISTED_RECORDS: usize = 500;
+/// Hard bound for scans that must see every record, such as crash recovery.
+const MAX_SCANNED_RECORDS: usize = 100_000;
+const JOURNAL_WAIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -49,14 +56,16 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
-    pub fn of(path: &Path) -> Result<Self> {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => Ok(Self::Symlink),
-            Ok(metadata) if metadata.is_dir() => Ok(Self::Directory),
-            Ok(metadata) if metadata.is_file() => Ok(Self::File),
-            Ok(_) => bail!("unsupported file type at {}", path.display()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::Absent),
-            Err(error) => Err(error.into()),
+    /// Kind of `path` from `fstatat(AT_SYMLINK_NOFOLLOW)` metadata, if present.
+    pub fn of_stat(stat: Option<&FileStat>, path: &Path) -> Result<Self> {
+        let Some(stat) = stat else {
+            return Ok(Self::Absent);
+        };
+        match SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT {
+            SFlag::S_IFLNK => Ok(Self::Symlink),
+            SFlag::S_IFDIR => Ok(Self::Directory),
+            SFlag::S_IFREG => Ok(Self::File),
+            _ => bail!("unsupported file type at {}", path.display()),
         }
     }
 }
@@ -144,6 +153,7 @@ fn record_path(state_dir: &Path, id: &str) -> Result<PathBuf> {
 }
 
 /// Exclusive lock serializing publication, undo, redo, discard and recovery.
+/// A restore holds it during extraction, so waiting is bounded.
 pub struct JournalLock {
     _file: File,
 }
@@ -163,14 +173,52 @@ impl JournalLock {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(directory.join(".lock"))?;
-        // SAFETY: the descriptor is valid for the lifetime of `file`.
-        let result = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
-        ensure!(result == 0, "failed to lock the restore journal");
-        Ok(Self { _file: file })
+        let deadline = Instant::now() + JOURNAL_WAIT;
+        loop {
+            // SAFETY: the descriptor is valid for the lifetime of `file`.
+            let result = unsafe {
+                libc::flock(
+                    std::os::fd::AsRawFd::as_raw_fd(&file),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            };
+            if result == 0 {
+                return Ok(Self { _file: file });
+            }
+            let error = io::Error::last_os_error();
+            ensure!(
+                matches!(error.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)),
+                "failed to lock the restore journal: {error}"
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "another Boxup operation is using the restore history; retry when it has finished"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
+pub fn record_exists(state_dir: &Path, id: &str) -> Result<bool> {
+    match fs::symlink_metadata(record_path(state_dir, id)?) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Refuse a record that could not be read back.
+pub fn ensure_record_fits(record: &RestoreRecord) -> Result<()> {
+    let size = serde_json::to_vec_pretty(record)?.len() as u64;
+    ensure!(
+        record.entries.len() <= MAX_RECORD_ENTRIES && size <= MAX_RECORD_BYTES / 2,
+        "this restore publishes too many paths for one record; split it into smaller restores"
+    );
+    Ok(())
+}
+
 pub fn create_record(state_dir: &Path, record: &RestoreRecord) -> Result<()> {
+    ensure_record_fits(record)?;
     let path = record_path(state_dir, &record.id)?;
     let mut file = OpenOptions::new()
         .write(true)
@@ -233,8 +281,27 @@ fn read_record(path: &Path) -> Result<RestoreRecord> {
     Ok(record)
 }
 
-/// Newest records first. Unreadable records are skipped with a warning.
+/// The 500 newest records, newest first. Unreadable records are skipped
+/// with a warning.
 pub fn list_records(state_dir: &Path) -> Result<Vec<RestoreRecord>> {
+    read_records(state_dir, MAX_LISTED_RECORDS, |_| true)
+}
+
+/// Every record that satisfies `keep`, newest first, for decisions that must
+/// not miss old records (crash recovery, overlapping restores). Only a hard
+/// bound far above the listing limit applies.
+pub fn scan_records(
+    state_dir: &Path,
+    keep: impl Fn(&RestoreRecord) -> bool,
+) -> Result<Vec<RestoreRecord>> {
+    read_records(state_dir, MAX_SCANNED_RECORDS, keep)
+}
+
+fn read_records(
+    state_dir: &Path,
+    limit: usize,
+    keep: impl Fn(&RestoreRecord) -> bool,
+) -> Result<Vec<RestoreRecord>> {
     let directory = records_dir(state_dir);
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
@@ -252,11 +319,18 @@ pub fn list_records(state_dir: &Path) -> Result<Vec<RestoreRecord>> {
         }
     }
     names.sort_unstable_by(|a, b| b.cmp(a));
-    names.truncate(MAX_LISTED_RECORDS);
-    let mut records = Vec::with_capacity(names.len());
+    if limit == MAX_SCANNED_RECORDS && names.len() > limit {
+        tracing::warn!(
+            records = names.len(),
+            "only the {limit} newest restore records are scanned"
+        );
+    }
+    names.truncate(limit);
+    let mut records = Vec::new();
     for id in names {
         match read_record(&directory.join(format!("{id}.json"))) {
-            Ok(record) => records.push(record),
+            Ok(record) if keep(&record) => records.push(record),
+            Ok(_) => {}
             Err(error) => {
                 tracing::warn!(restore = %id, "skipping unreadable restore record: {error:#}")
             }
