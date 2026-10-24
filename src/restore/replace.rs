@@ -381,8 +381,7 @@ fn build_plan(
             {
                 ensure!(
                     item.uid.is_none_or(|uid| uid == home.uid),
-                    "the snapshot contains files of another user below {}; use an administrator restore",
-                    target.display()
+                    super::ForeignOwner(target.display().to_string())
                 );
             }
         }

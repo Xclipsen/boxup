@@ -99,11 +99,16 @@ impl RehearsalReport {
 
     /// Path-free summary stored in the job history and sent to notifications.
     pub fn summary(&self) -> String {
+        let mismatches = self.mismatches.len();
         format!(
-            "{} files, {} compared, {} mismatches",
+            "{} files, {} compared, {mismatches} {}",
             self.sampled,
             self.compared,
-            self.mismatches.len()
+            if mismatches == 1 {
+                "mismatch"
+            } else {
+                "mismatches"
+            }
         )
     }
 
@@ -1409,7 +1414,7 @@ mod tests {
         assert_eq!(job.state, JobState::Failed);
         assert_eq!(
             job.message.as_deref(),
-            Some("4 files, 2 compared, 1 mismatches")
+            Some("4 files, 2 compared, 1 mismatch")
         );
         assert_eq!(job.archive_name.as_deref(), Some("test-newest"));
         assert_eq!(job.archive_id.as_deref(), Some("a".repeat(64).as_str()));
