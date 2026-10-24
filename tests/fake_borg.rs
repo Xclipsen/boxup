@@ -906,10 +906,19 @@ async fn optional_real_borg_uses_only_a_temporary_local_repository() {
 }
 
 fn write_executable(path: &std::path::Path, content: &str) {
-    fs::write(path, content).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o700);
-    fs::set_permissions(path, permissions).unwrap();
+    // A separate process writes the executable: a write descriptor held here
+    // could be inherited by a child another test forks concurrently and make
+    // the exec fail with ETXTBSY.
+    let source = path.with_extension(format!("source-{}", std::process::id()));
+    fs::write(&source, content).unwrap();
+    let status = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "0700"])
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::remove_file(source).unwrap();
 }
 
 fn fake_config(root: &std::path::Path, borg_path: PathBuf) -> Config {

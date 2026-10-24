@@ -1,6 +1,4 @@
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -903,13 +901,17 @@ impl Backend for RecordingBackend {
 }
 
 fn write_executable(path: &Path, content: &str) {
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = fs::File::create(&temporary).unwrap();
-    file.write_all(content.as_bytes()).unwrap();
-    file.sync_all().unwrap();
-    let mut permissions = file.metadata().unwrap().permissions();
-    permissions.set_mode(0o700);
-    file.set_permissions(permissions).unwrap();
-    drop(file);
-    fs::rename(temporary, path).unwrap();
+    // A separate process writes the executable: a write descriptor held here
+    // could be inherited by a child another test forks concurrently and make
+    // the exec fail with ETXTBSY.
+    let source = path.with_extension(format!("source-{}", std::process::id()));
+    fs::write(&source, content).unwrap();
+    let status = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "0700"])
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::remove_file(source).unwrap();
 }
