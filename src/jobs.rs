@@ -149,8 +149,18 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
                             .join("; ")
                     )),
                 });
-        self.record_result(job, "backup", &result, success_message.as_deref())
-            .await?;
+        let archive = result
+            .as_ref()
+            .ok()
+            .map(|backup| backup.snapshot.name.clone());
+        self.record_archive_result(
+            job,
+            "backup",
+            &result,
+            success_message.as_deref(),
+            archive.as_deref(),
+        )
+        .await?;
         result
     }
 
@@ -461,14 +471,33 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         result: &Result<T>,
         success_message: Option<&str>,
     ) -> Result<()> {
+        self.record_archive_result(job, kind, result, success_message, None)
+            .await
+    }
+
+    async fn record_archive_result<T>(
+        &self,
+        job: i64,
+        kind: &str,
+        result: &Result<T>,
+        success_message: Option<&str>,
+        archive: Option<&str>,
+    ) -> Result<()> {
         let (success, message) = match result {
             Ok(_) => (true, success_message.map(str::to_owned)),
             Err(error) => (false, Some(user_error_message(kind, error))),
         };
         self.index.finish_job(job, success, message.as_deref())?;
-        if let Err(error) = notify(self.config, kind, success).await {
-            tracing::warn!("notification failed: {error:#}");
-        }
+        send_notifications(
+            self.config,
+            &JobEvent {
+                kind,
+                success,
+                message: message.as_deref(),
+                archive,
+            },
+        )
+        .await;
         Ok(())
     }
 }
@@ -542,7 +571,8 @@ fn available_sources(sources: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(available)
 }
 
-fn user_error_message(kind: &str, error: &anyhow::Error) -> String {
+/// Path-free summary suitable for job history and third-party notifications.
+pub(crate) fn user_error_message(kind: &str, error: &anyhow::Error) -> String {
     let message = format!("{error:#}").to_ascii_lowercase();
     let reason = if kind == "index"
         && (message.contains("index size budget")
@@ -1640,46 +1670,224 @@ where
         .with_context(|| format!("{label} timed out after {timeout:?}"))?
 }
 
-async fn notify(config: &Config, operation: &str, success: bool) -> Result<()> {
-    if !config.notifications.enabled {
-        return Ok(());
+const CURL_PATH: &str = "/usr/bin/curl";
+const ENDPOINT_FILE_MAX_BYTES: u64 = 4096;
+const ENDPOINT_URL_MAX_LEN: usize = 2048;
+
+/// One finished job as reported to notification channels. `message` leaves the
+/// machine, so it must be a path-free summary such as `user_error_message`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JobEvent<'a> {
+    pub kind: &'a str,
+    pub success: bool,
+    pub message: Option<&'a str>,
+    pub archive: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotificationChannel {
+    Discord,
+    Webhook,
+    Healthcheck,
+}
+
+impl NotificationChannel {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Discord => "Discord",
+            Self::Webhook => "webhook",
+            Self::Healthcheck => "healthcheck",
+        }
     }
-    let webhook = config
-        .notifications
-        .discord_webhook_file
-        .as_ref()
-        .context("notification webhook file is not configured")?;
-    let webhook_metadata = fs::symlink_metadata(webhook)?;
+}
+
+struct CurlRequest {
+    command: Command,
+    body: Vec<u8>,
+    // Holds the endpoint URL; it must outlive the curl process.
+    config_file: tempfile::NamedTempFile,
+}
+
+/// Deliver `event` to every configured channel. A failed delivery is logged
+/// without its endpoint URL and never changes the job result.
+pub(crate) async fn send_notifications(config: &Config, event: &JobEvent<'_>) {
+    for (channel, path) in notification_targets(config, event) {
+        if let Err(message) =
+            deliver_notification(Path::new(CURL_PATH), config, channel, path, event).await
+        {
+            tracing::warn!("{} notification failed: {message}", channel.label());
+        }
+    }
+}
+
+fn notification_targets<'a>(
+    config: &'a Config,
+    event: &JobEvent<'_>,
+) -> Vec<(NotificationChannel, &'a Path)> {
+    let notifications = &config.notifications;
+    let mut targets = Vec::new();
+    if !notifications.enabled {
+        return targets;
+    }
+    if let Some(path) = &notifications.discord_webhook_file {
+        targets.push((NotificationChannel::Discord, path.as_path()));
+    }
+    if let Some(path) = &notifications.webhook_file {
+        if !event.success || notifications.notify_success {
+            targets.push((NotificationChannel::Webhook, path.as_path()));
+        }
+    }
+    if event.kind == "backup" {
+        if let Some(path) = &notifications.healthcheck_file {
+            targets.push((NotificationChannel::Healthcheck, path.as_path()));
+        }
+    }
+    targets
+}
+
+/// Errors are returned as already-redacted text.
+async fn deliver_notification(
+    curl: &Path,
+    config: &Config,
+    channel: NotificationChannel,
+    path: &Path,
+    event: &JobEvent<'_>,
+) -> std::result::Result<(), String> {
+    let url = read_endpoint(path, channel).map_err(|error| format!("{error:#}"))?;
+    let result = async {
+        let CurlRequest {
+            command,
+            body,
+            config_file,
+        } = notification_request(curl, config, channel, &url, event)?;
+        let outcome = run_command(command, Some(body), false, false, CURL_TIMEOUT).await;
+        drop(config_file);
+        let (status, _) = outcome.context("curl notification failed")?;
+        ensure!(status.success(), "curl notification failed with {status}");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    result.map_err(|error| redact_endpoint(&format!("{error:#}"), &url))
+}
+
+fn read_endpoint(path: &Path, channel: NotificationChannel) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "failed to open {} endpoint file {}",
+                channel.label(),
+                path.display()
+            )
+        })?;
+    let metadata = file.metadata()?;
     ensure!(
-        webhook_metadata.file_type().is_file() && !webhook_metadata.file_type().is_symlink(),
-        "notification webhook must be a regular non-symlink file"
+        metadata.file_type().is_file(),
+        "notification endpoint must be a regular non-symlink file"
     );
     ensure!(
-        webhook_metadata.mode() & 0o077 == 0,
-        "notification webhook must not be accessible by group or other"
+        metadata.mode() & 0o077 == 0,
+        "notification endpoint must not be accessible by group or other"
     );
-    let webhook_url = fs::read_to_string(webhook).context("failed to read notification webhook")?;
-    let webhook_url = webhook_url.trim();
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(file, ENDPOINT_FILE_MAX_BYTES + 1),
+        &mut text,
+    )
+    .context("failed to read notification endpoint")?;
     ensure!(
-        webhook_url.starts_with("https://discord.com/api/webhooks/")
-            || webhook_url.starts_with("https://discordapp.com/api/webhooks/"),
-        "notification file does not contain a Discord HTTPS webhook"
+        text.len() as u64 <= ENDPOINT_FILE_MAX_BYTES,
+        "notification endpoint file is too large"
+    );
+    let url = text.trim();
+    validate_endpoint(channel, url)?;
+    Ok(url.to_owned())
+}
+
+fn validate_endpoint(channel: NotificationChannel, url: &str) -> Result<()> {
+    let label = channel.label();
+    ensure!(
+        !url.is_empty() && url.len() <= ENDPOINT_URL_MAX_LEN,
+        "{label} endpoint has an invalid length"
     );
     ensure!(
-        !webhook_url.chars().any(|character| {
+        !url.chars().any(|character| {
             character.is_control() || character.is_whitespace() || matches!(character, '"' | '\\')
         }),
-        "notification webhook contains unsafe characters"
+        "{label} endpoint contains unsafe characters"
     );
-    let mut curl_config = tempfile::Builder::new()
+    match channel {
+        NotificationChannel::Discord => ensure!(
+            url.starts_with("https://discord.com/api/webhooks/")
+                || url.starts_with("https://discordapp.com/api/webhooks/"),
+            "notification file does not contain a Discord HTTPS webhook"
+        ),
+        NotificationChannel::Webhook | NotificationChannel::Healthcheck => {
+            let remainder = url
+                .strip_prefix("https://")
+                .with_context(|| format!("{label} endpoint must be an HTTPS URL"))?;
+            ensure!(
+                remainder
+                    .split(['/', '?', '#'])
+                    .next()
+                    .is_some_and(|authority| !authority.is_empty()),
+                "{label} endpoint has no host"
+            );
+        }
+    }
+    if channel == NotificationChannel::Healthcheck {
+        ensure!(
+            !url.contains(['?', '#']),
+            "healthcheck endpoint may not contain a query or fragment"
+        );
+    }
+    Ok(())
+}
+
+fn notification_request(
+    curl: &Path,
+    config: &Config,
+    channel: NotificationChannel,
+    url: &str,
+    event: &JobEvent<'_>,
+) -> Result<CurlRequest> {
+    let (target, content_type, body) = match channel {
+        NotificationChannel::Discord => (
+            url.to_owned(),
+            "application/json",
+            serde_json::to_vec(&discord_payload(config, event))?,
+        ),
+        NotificationChannel::Webhook => (
+            url.to_owned(),
+            "application/json",
+            serde_json::to_vec(&webhook_payload(config, event, utc_now()))?,
+        ),
+        NotificationChannel::Healthcheck => (
+            healthcheck_url(url, event.success),
+            "text/plain; charset=utf-8",
+            event_message(event).into_bytes(),
+        ),
+    };
+    curl_request(curl, &config.backup.state_dir, &target, content_type, body)
+}
+
+/// The URL can carry a token, so curl receives it only through a private
+/// config file, never through argv or the environment.
+fn curl_request(
+    curl: &Path,
+    state_dir: &Path,
+    url: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<CurlRequest> {
+    let mut config_file = tempfile::Builder::new()
         .prefix(".curl-")
-        .tempfile_in(&config.backup.state_dir)?;
-    writeln!(curl_config, "url = \"{webhook_url}\"")?;
-    curl_config.flush()?;
-    let payload = serde_json::to_vec(&serde_json::json!({
-        "content": format!("Boxup {} {} on {}", operation, if success { "succeeded" } else { "failed" }, config.host.id)
-    }))?;
-    let mut command = Command::new("/usr/bin/curl");
+        .tempfile_in(state_dir)?;
+    writeln!(config_file, "url = \"{url}\"")?;
+    config_file.flush()?;
+    let mut command = Command::new(curl);
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -1687,6 +1895,8 @@ async fn notify(config: &Config, operation: &str, success: bool) -> Result<()> {
             "--fail",
             "--silent",
             "--show-error",
+            "--proto",
+            "=https",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -1695,20 +1905,77 @@ async fn notify(config: &Config, operation: &str, success: bool) -> Result<()> {
             "POST",
         ])
         .arg("--config")
-        .arg(curl_config.path())
-        .args([
-            "--header",
-            "Content-Type: application/json",
-            "--data-binary",
-            "@-",
-        ])
+        .arg(config_file.path())
+        .arg("--header")
+        .arg(format!("Content-Type: {content_type}"))
+        .args(["--data-binary", "@-"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let (status, _) = run_command(command, Some(payload), false, false, CURL_TIMEOUT)
-        .await
-        .context("curl notification failed")?;
-    ensure!(status.success(), "curl notification failed with {status}");
-    Ok(())
+    Ok(CurlRequest {
+        command,
+        body,
+        config_file,
+    })
+}
+
+fn discord_payload(config: &Config, event: &JobEvent<'_>) -> serde_json::Value {
+    serde_json::json!({
+        "content": format!(
+            "Boxup {} {} on {}",
+            event.kind,
+            if event.success { "succeeded" } else { "failed" },
+            config.host.id
+        )
+    })
+}
+
+fn webhook_payload(
+    config: &Config,
+    event: &JobEvent<'_>,
+    timestamp: chrono::DateTime<Utc>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "host": config.host.id,
+        "event": event.kind,
+        "status": if event.success { "success" } else { "failure" },
+        "message": event_message(event),
+        "timestamp": timestamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    });
+    if let Some(archive) = event.archive {
+        payload["archive"] = archive.into();
+    }
+    payload
+}
+
+fn event_message(event: &JobEvent<'_>) -> String {
+    event.message.map_or_else(
+        || {
+            format!(
+                "{} {}",
+                event.kind,
+                if event.success { "succeeded" } else { "failed" }
+            )
+        },
+        str::to_owned,
+    )
+}
+
+fn healthcheck_url(url: &str, success: bool) -> String {
+    if success {
+        url.to_owned()
+    } else {
+        format!("{}/fail", url.trim_end_matches('/'))
+    }
+}
+
+fn redact_endpoint(message: &str, url: &str) -> String {
+    let mut redacted = message.to_owned();
+    for secret in [url, url.trim_end_matches('/')] {
+        if !secret.is_empty() {
+            redacted = redacted.replace(secret, "[redacted endpoint]");
+        }
+    }
+    redacted
 }
 
 fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
@@ -2099,5 +2366,457 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{error:#}").contains("test operation timed out"));
+    }
+
+    const SECRET_TOKEN: &str = "s3cr3t-token-value";
+
+    fn notification_config(root: &Path) -> Config {
+        let mut config: Config = toml::from_str(include_str!("../examples/desktop.toml")).unwrap();
+        config.backup.state_dir = root.join("state");
+        config.index.path = root.join("index.sqlite3");
+        config.notifications.enabled = true;
+        config.notifications.discord_webhook_file = Some(root.join("discord"));
+        config.notifications.webhook_file = Some(root.join("webhook"));
+        config.notifications.healthcheck_file = Some(root.join("healthcheck"));
+        config.validate().unwrap();
+        create_private_dir(&config.backup.state_dir).unwrap();
+        config
+    }
+
+    fn write_endpoint(path: &Path, url: &str, mode: u32) {
+        fs::write(path, format!("{url}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn event<'a>(kind: &'a str, success: bool) -> JobEvent<'a> {
+        JobEvent {
+            kind,
+            success,
+            message: None,
+            archive: None,
+        }
+    }
+
+    #[test]
+    fn notification_targets_follow_master_switch_and_channel_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = notification_config(temp.path());
+        let channels = |config: &Config, event: &JobEvent<'_>| {
+            notification_targets(config, event)
+                .into_iter()
+                .map(|(channel, _)| channel)
+                .collect::<Vec<_>>()
+        };
+        use NotificationChannel::{Discord, Healthcheck, Webhook};
+        assert_eq!(
+            channels(&config, &event("backup", true)),
+            [Discord, Healthcheck]
+        );
+        assert_eq!(
+            channels(&config, &event("backup", false)),
+            [Discord, Webhook, Healthcheck]
+        );
+        assert_eq!(
+            channels(&config, &event("rehearsal", false)),
+            [Discord, Webhook]
+        );
+        assert_eq!(channels(&config, &event("check", true)), [Discord]);
+        config.notifications.notify_success = true;
+        assert_eq!(channels(&config, &event("index", true)), [Discord, Webhook]);
+        config.notifications.enabled = false;
+        assert!(channels(&config, &event("backup", false)).is_empty());
+    }
+
+    #[test]
+    fn webhook_payload_has_the_documented_shape() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = notification_config(temp.path());
+        let timestamp = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let payload = webhook_payload(
+            &config,
+            &JobEvent {
+                kind: "backup",
+                success: true,
+                message: Some("Completed with note: files changed while being read"),
+                archive: Some("desktop-20260101T000000Z-1"),
+            },
+            timestamp,
+        );
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "host": "desktop",
+                "event": "backup",
+                "status": "success",
+                "message": "Completed with note: files changed while being read",
+                "archive": "desktop-20260101T000000Z-1",
+                "timestamp": "2023-11-14T22:13:20Z",
+            })
+        );
+        let failure = webhook_payload(&config, &event("check", false), timestamp);
+        assert_eq!(failure["status"], "failure");
+        assert_eq!(failure["message"], "check failed");
+        assert!(failure.get("archive").is_none());
+        assert_eq!(
+            discord_payload(&config, &event("rehearsal", false))["content"],
+            "Boxup rehearsal failed on desktop"
+        );
+        assert_eq!(
+            healthcheck_url("https://hc-ping.example/uuid/", false),
+            "https://hc-ping.example/uuid/fail"
+        );
+        assert_eq!(
+            healthcheck_url("https://hc-ping.example/uuid", true),
+            "https://hc-ping.example/uuid"
+        );
+    }
+
+    #[test]
+    fn endpoint_validation_accepts_only_safe_https_urls() {
+        use NotificationChannel::{Discord, Healthcheck, Webhook};
+        for (channel, url) in [
+            (Discord, "https://discord.com/api/webhooks/1/token"),
+            (Webhook, "https://ntfy.example/topic"),
+            (Webhook, "https://gotify.example/message?token=abc"),
+            (Healthcheck, "https://hc-ping.com/0f2c-uuid"),
+        ] {
+            validate_endpoint(channel, url).unwrap();
+        }
+        for (channel, url) in [
+            (Discord, "https://example.com/api/webhooks/1/token"),
+            (Webhook, "http://ntfy.example/topic"),
+            (Webhook, "https:///no-host"),
+            (Webhook, "file:///etc/shadow"),
+            (Webhook, "https://example.com/a b"),
+            (Webhook, "https://example.com/\"quoted"),
+            (Webhook, "https://example.com/back\\slash"),
+            (Webhook, "https://example.com/new\nline"),
+            (Webhook, ""),
+            (Healthcheck, "https://hc-ping.com/uuid?create=1"),
+            (Healthcheck, "https://hc-ping.com/uuid#fragment"),
+        ] {
+            let error = validate_endpoint(channel, url).unwrap_err();
+            if url.len() > 12 {
+                assert!(!format!("{error:#}").contains(url), "{url}");
+            }
+        }
+        let long = format!("https://example.com/{}", "a".repeat(ENDPOINT_URL_MAX_LEN));
+        assert!(validate_endpoint(Webhook, &long).is_err());
+    }
+
+    #[test]
+    fn endpoint_file_must_be_private_regular_and_not_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!("https://ntfy.example/{SECRET_TOKEN}");
+        let private = temp.path().join("private");
+        write_endpoint(&private, &url, 0o600);
+        assert_eq!(
+            read_endpoint(&private, NotificationChannel::Webhook).unwrap(),
+            url
+        );
+
+        let shared = temp.path().join("shared");
+        write_endpoint(&shared, &url, 0o644);
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        let oversized = temp.path().join("oversized");
+        write_endpoint(&oversized, &"a".repeat(8192), 0o600);
+        for path in [&shared, &link, &oversized, &temp.path().join("missing")] {
+            let error = read_endpoint(path, NotificationChannel::Webhook).unwrap_err();
+            assert!(!format!("{error:#}").contains(SECRET_TOKEN));
+        }
+    }
+
+    #[test]
+    fn curl_request_keeps_endpoint_out_of_argv_and_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!("https://ntfy.example/{SECRET_TOKEN}");
+        let request = curl_request(
+            Path::new(CURL_PATH),
+            temp.path(),
+            &url,
+            "application/json",
+            b"{}".to_vec(),
+        )
+        .unwrap();
+        let command = request.command.as_std();
+        assert_eq!(command.get_program(), CURL_PATH);
+        let arguments: Vec<String> = command
+            .get_args()
+            .map(|argument| argument.to_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            arguments
+                .iter()
+                .all(|argument| !argument.contains(SECRET_TOKEN) && !argument.contains("ntfy"))
+        );
+        let config_position = arguments
+            .iter()
+            .position(|argument| argument == "--config")
+            .unwrap();
+        assert_eq!(
+            Path::new(&arguments[config_position + 1]),
+            request.config_file.path()
+        );
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair == ["--proto", "=https"])
+        );
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair == ["--data-binary", "@-"])
+        );
+        let environment: Vec<_> = command.get_envs().collect();
+        assert_eq!(
+            environment,
+            [(
+                std::ffi::OsStr::new("PATH"),
+                Some(std::ffi::OsStr::new("/usr/bin:/bin"))
+            )]
+        );
+        assert_eq!(
+            fs::read_to_string(request.config_file.path()).unwrap(),
+            format!("url = \"{url}\"\n")
+        );
+        assert_eq!(
+            fs::metadata(request.config_file.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let config_path = request.config_file.path().to_path_buf();
+        drop(request);
+        assert!(!config_path.exists());
+    }
+
+    fn fake_curl(directory: &Path, exit_code: u8) -> PathBuf {
+        let script = directory.join("fake-curl");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -eu\nlog=$(dirname \"$0\")\nprintf '%s\\n' \"$@\" >\"$log/argv\"\ncat >\"$log/stdin\"\nprevious=''\nfor argument in \"$@\"; do\n  if [ \"$previous\" = --config ]; then cp \"$argument\" \"$log/curl-config\"; fi\n  previous=$argument\ndone\nexit {exit_code}\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        script
+    }
+
+    #[tokio::test]
+    async fn delivery_passes_endpoint_only_through_the_private_curl_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = notification_config(temp.path());
+        let tools = temp.path().join("tools");
+        fs::create_dir(&tools).unwrap();
+        let curl = fake_curl(&tools, 0);
+        let webhook = format!("https://ntfy.example/{SECRET_TOKEN}");
+        write_endpoint(
+            config.notifications.webhook_file.as_ref().unwrap(),
+            &webhook,
+            0o600,
+        );
+        let backup = JobEvent {
+            kind: "backup",
+            success: false,
+            message: Some("backup failed: configured data could not be read"),
+            archive: None,
+        };
+
+        deliver_notification(
+            &curl,
+            &config,
+            NotificationChannel::Webhook,
+            config.notifications.webhook_file.as_ref().unwrap(),
+            &backup,
+        )
+        .await
+        .unwrap();
+        let argv = fs::read_to_string(tools.join("argv")).unwrap();
+        assert!(!argv.contains(SECRET_TOKEN));
+        assert_eq!(
+            fs::read_to_string(tools.join("curl-config")).unwrap(),
+            format!("url = \"{webhook}\"\n")
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&fs::read(tools.join("stdin")).unwrap()).unwrap();
+        assert_eq!(body["host"], "desktop");
+        assert_eq!(body["event"], "backup");
+        assert_eq!(body["status"], "failure");
+        assert_eq!(
+            body["message"],
+            "backup failed: configured data could not be read"
+        );
+
+        let ping = format!("https://hc-ping.example/{SECRET_TOKEN}");
+        write_endpoint(
+            config.notifications.healthcheck_file.as_ref().unwrap(),
+            &ping,
+            0o600,
+        );
+        deliver_notification(
+            &curl,
+            &config,
+            NotificationChannel::Healthcheck,
+            config.notifications.healthcheck_file.as_ref().unwrap(),
+            &backup,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !fs::read_to_string(tools.join("argv"))
+                .unwrap()
+                .contains(SECRET_TOKEN)
+        );
+        assert_eq!(
+            fs::read_to_string(tools.join("curl-config")).unwrap(),
+            format!("url = \"{ping}/fail\"\n")
+        );
+        assert_eq!(
+            fs::read_to_string(tools.join("stdin")).unwrap(),
+            "backup failed: configured data could not be read"
+        );
+
+        let failing = fake_curl(&tools, 22);
+        let warning = deliver_notification(
+            &failing,
+            &config,
+            NotificationChannel::Webhook,
+            config.notifications.webhook_file.as_ref().unwrap(),
+            &backup,
+        )
+        .await
+        .unwrap_err();
+        assert!(warning.contains("curl notification failed"));
+        assert!(!warning.contains(SECRET_TOKEN));
+        assert!(
+            fs::read_dir(&config.backup.state_dir)
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".curl-"))
+        );
+    }
+
+    #[test]
+    fn redaction_removes_endpoint_from_diagnostics() {
+        let url = format!("https://hc-ping.example/{SECRET_TOKEN}/");
+        let message = format!("failed for {url} and {}fail", url.trim_end_matches('/'));
+        let redacted = redact_endpoint(&message, &url);
+        assert!(!redacted.contains(SECRET_TOKEN));
+        assert!(redacted.contains("[redacted endpoint]"));
+    }
+
+    struct CheckBackend {
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for CheckBackend {
+        async fn preflight(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn repository_exists(&self) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn init_repository(&self) -> Result<()> {
+            bail!("not used")
+        }
+
+        async fn repository_identity(&self) -> Result<crate::domain::RepositoryIdentity> {
+            bail!("not used")
+        }
+
+        async fn list_snapshots(&self) -> Result<Vec<Snapshot>> {
+            bail!("not used")
+        }
+
+        async fn list_files(
+            &self,
+            _snapshot: &str,
+            _path: Option<&str>,
+        ) -> Result<crate::backend::FileStream> {
+            bail!("not used")
+        }
+
+        async fn create(&self, _request: &CreateRequest) -> Result<BackupResult> {
+            bail!("not used")
+        }
+
+        async fn extract(&self, _snapshot: &str, _paths: &[String], _target: &Path) -> Result<()> {
+            bail!("not used")
+        }
+
+        async fn mount(&self, _snapshot: &str, _target: &Path) -> Result<()> {
+            bail!("not used")
+        }
+
+        async fn umount(&self, _target: &Path) -> Result<()> {
+            bail!("not used")
+        }
+
+        async fn diff(
+            &self,
+            _a: &str,
+            _b: &str,
+            _path: Option<&str>,
+        ) -> Result<crate::backend::DiffStream> {
+            bail!("not used")
+        }
+
+        async fn prune(&self, _prefix: &str, _keep: (u32, u32, u32), _dry_run: bool) -> Result<()> {
+            bail!("not used")
+        }
+
+        async fn compact(&self) -> Result<()> {
+            bail!("not used")
+        }
+
+        async fn check(&self, _verify_data: bool) -> Result<()> {
+            ensure!(!self.fail, "repository check exploded");
+            Ok(())
+        }
+
+        async fn key_export(&self, _destination: &Path) -> Result<()> {
+            bail!("not used")
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_failures_never_change_the_job_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = notification_config(temp.path());
+        config.notifications.notify_success = true;
+        // Group-readable endpoint files are refused before curl could start.
+        for path in config.notifications.endpoint_files() {
+            write_endpoint(path, &format!("https://ntfy.example/{SECRET_TOKEN}"), 0o644);
+        }
+        let index = Index::open(&config.index.path).unwrap();
+
+        JobRunner::new(&config, &CheckBackend { fail: false }, &index)
+            .check(false)
+            .await
+            .unwrap();
+        let job = index.latest_job("check").unwrap().unwrap();
+        assert_eq!(job.state, crate::domain::JobState::Succeeded);
+
+        let error = JobRunner::new(&config, &CheckBackend { fail: true }, &index)
+            .check(false)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("repository check exploded"));
+        let job = index.latest_job("check").unwrap().unwrap();
+        assert_eq!(job.state, crate::domain::JobState::Failed);
+        assert_eq!(
+            job.message.as_deref(),
+            Some("check failed: the backup destination could not be reached or verified")
+        );
     }
 }

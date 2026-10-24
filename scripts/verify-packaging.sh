@@ -130,8 +130,8 @@ grep -Fq "\"\$systemctl_path\" enable --now \"\$index_timer\"" "$automation"
 grep -Fq "boxup-backup-desktop@\$profile.timer" "$automation"
 grep -Fq "boxup-backup-server@\$profile.timer" "$automation"
 grep -Fq "boxup-index@\$profile.timer" "$automation"
-if grep -Eq 'boxup-(maintenance|check)@' "$automation"; then
-  printf '%s\n' 'Automation helper may not manage maintenance or check units.' >&2
+if grep -Eq 'boxup-(maintenance|check|rehearse)@' "$automation"; then
+  printf '%s\n' 'Automation helper may not manage maintenance, check, or rehearsal units.' >&2
   exit 1
 fi
 sh "$project_dir/tests/setup-automation.sh"

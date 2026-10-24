@@ -75,10 +75,7 @@ fn profile(root: &Path, borg_path: PathBuf, home: &Path) -> Config {
             due_hours: 20,
             calendar: None,
         },
-        notifications: NotificationsConfig {
-            enabled: false,
-            discord_webhook_file: None,
-        },
+        notifications: NotificationsConfig::default(),
         docker: DockerConfig {
             enabled: false,
             staging_dir: None,

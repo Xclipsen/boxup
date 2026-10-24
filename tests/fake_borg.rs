@@ -965,6 +965,7 @@ fn fake_config(root: &std::path::Path, borg_path: PathBuf) -> Config {
         notifications: NotificationsConfig {
             enabled: false,
             discord_webhook_file: None,
+            ..Default::default()
         },
         docker: DockerConfig {
             enabled: false,

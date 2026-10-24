@@ -389,9 +389,7 @@ pub(crate) fn ensure_not_denied(
     if let Some(path) = &config.repository.maintenance_ssh_key {
         denied.push(path);
     }
-    if let Some(path) = &config.notifications.discord_webhook_file {
-        denied.push(path);
-    }
+    denied.extend(config.notifications.endpoint_files().map(PathBuf::as_path));
     for path in denied {
         if allow_inventory
             && path == config.backup.state_dir

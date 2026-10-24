@@ -104,6 +104,9 @@ enum Commands {
         #[arg(long)]
         verify_data: bool,
     },
+    /// Restore a sample of the newest live archive into a private workspace
+    /// and compare it with the live files; nothing live is written.
+    Rehearse(RehearseArgs),
     Index {
         #[command(subcommand)]
         command: IndexCommand,
@@ -214,6 +217,18 @@ struct RestoreArgs {
     sudo: bool,
 }
 
+#[derive(Args, Clone, Copy)]
+struct RehearseArgs {
+    /// Number of regular files to restore and compare.
+    #[arg(long, value_name = "N", default_value_t = boxup::rehearsal::DEFAULT_SAMPLE)]
+    sample: usize,
+    /// Upper bound for the total size of the restored sample.
+    #[arg(long, value_name = "BYTES", default_value_t = boxup::rehearsal::DEFAULT_MAX_BYTES)]
+    max_bytes: u64,
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Serialize)]
 struct StatusOutput {
     host: String,
@@ -229,6 +244,7 @@ struct StatusOutput {
     latest_backup_attempt: Option<boxup::domain::JobRecord>,
     running_jobs: Vec<boxup::domain::JobRecord>,
     jobs: Vec<boxup::domain::JobRecord>,
+    last_rehearsal: Option<boxup::domain::JobRecord>,
 }
 
 const INDEX_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -536,6 +552,21 @@ async fn run(mut cli: Cli) -> Result<()> {
                 .check(verify_data)
                 .await?;
         }
+        Commands::Rehearse(args) => {
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
+            let report = boxup::rehearsal::rehearse(
+                &backend,
+                &config,
+                &index,
+                &boxup::rehearsal::RehearsalOptions {
+                    sample: args.sample,
+                    max_bytes: args.max_bytes,
+                    lock_wait: None,
+                },
+            )
+            .await?;
+            print_rehearsal(&report, args.json)?;
+        }
         Commands::Index {
             command: IndexCommand::Compact,
         } => {
@@ -572,12 +603,25 @@ async fn run(mut cli: Cli) -> Result<()> {
         Commands::Config {
             command: ConfigCommand::CredentialRequirements,
         } => {
+            let notifications = &config.notifications;
+            let required: Vec<&str> = [
+                (
+                    "discord_webhook",
+                    notifications.discord_webhook_file.is_some(),
+                ),
+                ("webhook", notifications.webhook_file.is_some()),
+                ("healthcheck", notifications.healthcheck_file.is_some()),
+            ]
+            .into_iter()
+            .filter(|(_, configured)| notifications.enabled && *configured)
+            .map(|(name, _)| name)
+            .collect();
             println!(
                 "{}",
-                if config.notifications.enabled {
-                    "discord_webhook"
+                if required.is_empty() {
+                    "none".to_owned()
                 } else {
-                    "none"
+                    required.join(",")
                 }
             );
         }
@@ -787,10 +831,14 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
             drop(lock);
             invoke_root_operation(&browse.system_profile, RootOperation::IndexRefresh).await?;
         }
+        Commands::Rehearse(args) => {
+            drop(lock);
+            invoke_root_operation(&browse.system_profile, RootOperation::rehearse(args)).await?;
+        }
         Commands::Automation { .. } => unreachable!("automation is handled before index access"),
         Commands::Setup => unreachable!("setup is handled before browse profile discovery"),
         _ => bail!(
-            "--browse-config supports only backup, automation, status, snapshots, ls, search, and index refresh"
+            "--browse-config supports only backup, automation, status, snapshots, ls, search, index refresh, and rehearse"
         ),
     }
     Ok(())
@@ -819,8 +867,9 @@ fn load_status(
     due_hours: u64,
     index_usable: bool,
 ) -> Result<StatusOutput> {
-    let summary = if Index::exists(index_path) {
-        Index::open_read_only(index_path)?.summary()?
+    let (summary, last_rehearsal) = if Index::exists(index_path) {
+        let index = Index::open_read_only(index_path)?;
+        (index.summary()?, index.latest_job("rehearsal")?)
     } else {
         Default::default()
     };
@@ -854,6 +903,7 @@ fn load_status(
         latest_backup_attempt,
         running_jobs,
         jobs,
+        last_rehearsal,
     })
 }
 
@@ -1014,6 +1064,17 @@ fn print_status(status: StatusOutput, json: bool) -> Result<()> {
             .map(|value| value.to_rfc3339())
             .unwrap_or_else(|| "never".into())
     );
+    match &status.last_rehearsal {
+        Some(job) => println!(
+            "Restore rehearsal: {:?} {}{}",
+            job.state,
+            job.finished_at.unwrap_or(job.started_at).to_rfc3339(),
+            job.message
+                .as_deref()
+                .map_or_else(String::new, |message| format!(" ({message})"))
+        ),
+        None => println!("Restore rehearsal: never"),
+    }
     if !status.jobs.is_empty() {
         println!("Recent jobs:");
         for job in status.jobs.iter().take(5) {
@@ -1037,6 +1098,21 @@ fn print_status(status: StatusOutput, json: bool) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Prints the report and fails the command when restored data did not match.
+fn print_rehearsal(report: &boxup::rehearsal::RehearsalReport, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        println!("{}", report.render_text());
+    }
+    ensure!(
+        report.succeeded(),
+        "restore rehearsal found {} mismatched files",
+        report.mismatches.len()
+    );
     Ok(())
 }
 
@@ -1253,6 +1329,7 @@ fn supports_auto_browse(command: &Commands) -> bool {
             | Commands::Snapshots { .. }
             | Commands::Ls { .. }
             | Commands::Search { .. }
+            | Commands::Rehearse(_)
             | Commands::Index {
                 command: IndexCommand::Refresh | IndexCommand::Compact,
             }
@@ -1503,6 +1580,21 @@ enum RootOperation {
         path: Option<String>,
         json: bool,
     },
+    Rehearse {
+        sample: usize,
+        max_bytes: u64,
+        json: bool,
+    },
+}
+
+impl RootOperation {
+    fn rehearse(args: RehearseArgs) -> Self {
+        Self::Rehearse {
+            sample: args.sample,
+            max_bytes: args.max_bytes,
+            json: args.json,
+        }
+    }
 }
 
 fn is_system_profile_path(path: &Path) -> bool {
@@ -1539,6 +1631,7 @@ fn delegated_operation(command: &Commands) -> Option<RootOperation> {
             path: path.clone(),
             json: *json,
         }),
+        Commands::Rehearse(args) => Some(RootOperation::rehearse(*args)),
         _ => None,
     }
 }
@@ -1592,6 +1685,21 @@ async fn invoke_root_operation(config: &Path, operation: RootOperation) -> Resul
             if let Some(path) = path {
                 command.arg(path);
             }
+            if json {
+                command.arg("--json");
+            }
+        }
+        RootOperation::Rehearse {
+            sample,
+            max_bytes,
+            json,
+        } => {
+            command
+                .arg("rehearse")
+                .arg("--sample")
+                .arg(sample.to_string())
+                .arg("--max-bytes")
+                .arg(max_bytes.to_string());
             if json {
                 command.arg("--json");
             }
@@ -1802,6 +1910,39 @@ mod tests {
             panic!("backup run command was not parsed");
         };
         assert!(matches!(command, Some(BackupCommand::Run)));
+    }
+
+    #[test]
+    fn rehearse_delegates_to_the_fixed_root_operation() {
+        let cli = Cli::try_parse_from(["boxup", "rehearse"]).unwrap();
+        assert!(supports_auto_browse(&cli.command));
+        assert!(matches!(
+            delegated_operation(&cli.command),
+            Some(RootOperation::Rehearse {
+                sample: boxup::rehearsal::DEFAULT_SAMPLE,
+                max_bytes: boxup::rehearsal::DEFAULT_MAX_BYTES,
+                json: false
+            })
+        ));
+        let cli = Cli::try_parse_from([
+            "boxup",
+            "rehearse",
+            "--sample",
+            "3",
+            "--max-bytes",
+            "4096",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            delegated_operation(&cli.command),
+            Some(RootOperation::Rehearse {
+                sample: 3,
+                max_bytes: 4096,
+                json: true
+            })
+        ));
+        assert!(Cli::try_parse_from(["boxup", "rehearse", "--to", "/tmp"]).is_err());
     }
 
     #[test]

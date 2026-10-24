@@ -77,7 +77,20 @@ enum Operation {
         #[arg(long)]
         json: bool,
     },
+    /// Read-only for the repository: restores a bounded sample into private
+    /// staging, compares it with live files, and removes it again.
+    Rehearse {
+        #[arg(long, default_value_t = boxup::rehearsal::DEFAULT_SAMPLE)]
+        sample: usize,
+        #[arg(long, default_value_t = boxup::rehearsal::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+        #[arg(long)]
+        json: bool,
+    },
 }
+
+/// Scheduled rehearsals queue behind an active backup instead of failing.
+const REHEARSAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 #[tokio::main(worker_threads = 2)]
 async fn main() {
@@ -120,16 +133,7 @@ async fn run() -> Result<()> {
     if matches!(&cli.operation, Operation::Init) {
         ensure_new_setup_mode(&config)?;
     }
-    if matches!(
-        &cli.operation,
-        Operation::Init
-            | Operation::Backup { .. }
-            | Operation::Due
-            | Operation::Maintenance { .. }
-            | Operation::Check { .. }
-            | Operation::IndexRefresh
-            | Operation::IndexDue
-    ) {
+    if requires_completed_live_validation(&cli.operation) {
         ensure_live_validation_completed(&config)?;
     }
     match &cli.operation {
@@ -326,6 +330,34 @@ async fn run() -> Result<()> {
         Operation::RestoreOverwrite { snapshot, paths } => {
             boxup::restore::restore_overwrite_root(&backend, &config, &snapshot, &paths).await?;
         }
+        Operation::Rehearse {
+            sample,
+            max_bytes,
+            json,
+        } => {
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
+            let report = boxup::rehearsal::rehearse(
+                &backend,
+                &config,
+                &index,
+                &boxup::rehearsal::RehearsalOptions {
+                    sample,
+                    max_bytes,
+                    lock_wait: Some(REHEARSAL_LOCK_WAIT),
+                },
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.render_text());
+            }
+            ensure!(
+                report.succeeded(),
+                "restore rehearsal found {} mismatched files",
+                report.mismatches.len()
+            );
+        }
         Operation::Prepare | Operation::ValidateConfig | Operation::PrintSchedule => unreachable!(),
         Operation::AuditSources { .. } | Operation::Doctor { .. } => {
             unreachable!("read-only reports are handled before credential validation")
@@ -382,6 +414,21 @@ fn write_backup_event(
     event: &BackupProtocolEvent,
 ) -> Result<()> {
     write_json_line(output, event)
+}
+
+/// Operations that write the repository or its derived state. Read-only
+/// operations such as listings and rehearsals do not consume the marker.
+fn requires_completed_live_validation(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Init
+            | Operation::Backup { .. }
+            | Operation::Due
+            | Operation::Maintenance { .. }
+            | Operation::Check { .. }
+            | Operation::IndexRefresh
+            | Operation::IndexDue
+    )
 }
 
 fn ensure_live_validation_completed(config: &Config) -> Result<()> {
@@ -558,9 +605,7 @@ fn validate_system_credentials(config: &Config) -> Result<()> {
         secrets.push(path);
     }
     if config.notifications.enabled {
-        if let Some(path) = &config.notifications.discord_webhook_file {
-            secrets.push(path);
-        }
+        secrets.extend(config.notifications.endpoint_files().map(PathBuf::as_path));
     }
     for path in secrets {
         let metadata = path
@@ -639,6 +684,63 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn rehearsal_is_a_fixed_bounded_read_operation() {
+        let cli = Cli::try_parse_from([
+            "boxup-root",
+            "--config",
+            "/etc/boxup/desktop.toml",
+            "rehearse",
+        ])
+        .unwrap();
+        let Operation::Rehearse {
+            sample,
+            max_bytes,
+            json,
+        } = cli.operation
+        else {
+            panic!("rehearse was not parsed");
+        };
+        assert_eq!(sample, boxup::rehearsal::DEFAULT_SAMPLE);
+        assert_eq!(max_bytes, boxup::rehearsal::DEFAULT_MAX_BYTES);
+        assert!(!json);
+
+        let cli = Cli::try_parse_from([
+            "boxup-root",
+            "--config",
+            "/etc/boxup/desktop.toml",
+            "rehearse",
+            "--json",
+            "--sample",
+            "5",
+            "--max-bytes",
+            "1024",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.operation,
+            Operation::Rehearse {
+                sample: 5,
+                max_bytes: 1024,
+                json: true
+            }
+        ));
+        assert!(!requires_completed_live_validation(&cli.operation));
+        assert!(requires_completed_live_validation(&Operation::Backup {
+            progress_json: false
+        }));
+        for extra in [["rehearse", "/home"], ["rehearse", "--to"]] {
+            assert!(
+                Cli::try_parse_from(
+                    ["boxup-root", "--config", "/etc/boxup/desktop.toml"]
+                        .into_iter()
+                        .chain(extra)
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
