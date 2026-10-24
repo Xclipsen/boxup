@@ -25,7 +25,15 @@ pub const MAX_RECORD_ENTRIES: usize = 1000;
 const MAX_LISTED_RECORDS: usize = 500;
 /// Hard bound for scans that must see every record, such as crash recovery.
 const MAX_SCANNED_RECORDS: usize = 100_000;
-const JOURNAL_WAIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
+/// How long history requests wait for the journal lock.
+pub(crate) const JOURNAL_WAIT: Duration =
+    Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
+/// How long a staged restore waits for the journal lock before publishing;
+/// other holders only record, publish or swap a bounded number of paths.
+pub(crate) const PUBLICATION_WAIT: Duration =
+    Duration::from_millis(if cfg!(test) { 1000 } else { 300_000 });
+const SEQUENCE_FILE: &str = ".sequence";
+const MAX_NUMBER_FILE_BYTES: u64 = 32;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -73,8 +81,15 @@ impl EntryKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryState {
+    /// Never published.
     Pending,
+    /// Published. In an `undone` record the previous version is live and the
+    /// archived one kept; otherwise the archived version is live.
     Published,
+    /// Published and swapped back: the previous version is live and the
+    /// archived one kept. Only `partial` records use this, after an undo or
+    /// redo stopped halfway because a swap could not be reversed.
+    Reverted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,50 +167,120 @@ fn record_path(state_dir: &Path, id: &str) -> Result<PathBuf> {
     Ok(records_dir(state_dir).join(format!("{id}.json")))
 }
 
-/// Exclusive lock serializing publication, undo, redo, discard and recovery.
-/// A restore holds it during extraction, so waiting is bounded.
+/// Exclusive lock serializing record creation, publication, undo, redo,
+/// discard and recovery. Restores do not hold it while they validate or
+/// extract; their records are protected by a [`RecordLock`] instead.
 pub struct JournalLock {
     _file: File,
 }
 
+fn open_lock_file(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?)
+}
+
+/// Try `flock(LOCK_EX | LOCK_NB)`; false while another descriptor holds it.
+fn try_lock_exclusive(file: &File) -> Result<bool> {
+    // SAFETY: the descriptor is valid for the lifetime of `file`.
+    let result = unsafe {
+        libc::flock(
+            std::os::fd::AsRawFd::as_raw_fd(file),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    ensure!(
+        matches!(error.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)),
+        "failed to lock the restore journal: {error}"
+    );
+    Ok(false)
+}
+
+const JOURNAL_BUSY: &str =
+    "another Boxup operation is using the restore history; retry when it has finished";
+
 impl JournalLock {
-    pub fn acquire(state_dir: &Path) -> Result<Self> {
+    fn open(state_dir: &Path) -> Result<File> {
         let directory = records_dir(state_dir);
         create_directory_all_no_follow(
             &directory,
             nix::sys::stat::Mode::from_bits_truncate(0o700),
         )?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(directory.join(".lock"))?;
+        open_lock_file(&directory.join(".lock"))
+    }
+
+    /// Wait up to [`JOURNAL_WAIT`], blocking the thread between attempts.
+    pub fn acquire(state_dir: &Path) -> Result<Self> {
+        let file = Self::open(state_dir)?;
         let deadline = Instant::now() + JOURNAL_WAIT;
         loop {
-            // SAFETY: the descriptor is valid for the lifetime of `file`.
-            let result = unsafe {
-                libc::flock(
-                    std::os::fd::AsRawFd::as_raw_fd(&file),
-                    libc::LOCK_EX | libc::LOCK_NB,
-                )
-            };
-            if result == 0 {
+            if try_lock_exclusive(&file)? {
                 return Ok(Self { _file: file });
             }
-            let error = io::Error::last_os_error();
-            ensure!(
-                matches!(error.raw_os_error(), Some(libc::EWOULDBLOCK | libc::EINTR)),
-                "failed to lock the restore journal: {error}"
-            );
-            ensure!(
-                Instant::now() < deadline,
-                "another Boxup operation is using the restore history; retry when it has finished"
-            );
+            ensure!(Instant::now() < deadline, JOURNAL_BUSY);
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Wait up to `wait` without blocking the async runtime.
+    pub(crate) async fn acquire_async(state_dir: &Path, wait: Duration) -> Result<Self> {
+        let file = Self::open(state_dir)?;
+        let deadline = Instant::now() + wait;
+        loop {
+            if try_lock_exclusive(&file)? {
+                return Ok(Self { _file: file });
+            }
+            ensure!(Instant::now() < deadline, JOURNAL_BUSY);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Held by the process that runs a restore while its record is `prepared` or
+/// `publishing`. Recovery reconciles such a record only when its lock is free,
+/// that is, when the restoring process is gone. The lock file is removed when
+/// the lock is dropped.
+pub(crate) struct RecordLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl RecordLock {
+    fn path(state_dir: &Path, id: &str) -> Result<PathBuf> {
+        validate_id("restore id", id)?;
+        Ok(records_dir(state_dir).join(format!("{id}.lock")))
+    }
+
+    /// The lock of a record that this process is about to create.
+    pub fn acquire(state_dir: &Path, id: &str) -> Result<Self> {
+        Self::try_acquire(state_dir, id)?.context("restore record is in use")
+    }
+
+    /// `None` while another process runs the restore.
+    pub fn try_acquire(state_dir: &Path, id: &str) -> Result<Option<Self>> {
+        let path = Self::path(state_dir, id)?;
+        let file = open_lock_file(&path)?;
+        // Constructed only when locked: dropping a lock removes its file.
+        if try_lock_exclusive(&file)? {
+            Ok(Some(Self { _file: file, path }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl Drop for RecordLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -342,4 +427,99 @@ fn read_records(
 fn sync_directory(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
+}
+
+fn sequence_path(state_dir: &Path, id: &str) -> Result<PathBuf> {
+    validate_id("restore id", id)?;
+    Ok(records_dir(state_dir).join(format!("{id}.seq")))
+}
+
+/// Assign the next publication sequence number to the record `id` and persist
+/// it next to the record. Holding the journal lock serializes assignments, so
+/// sequence numbers follow publication order regardless of the clock.
+pub(crate) fn assign_sequence(state_dir: &Path, id: &str, _lock: &JournalLock) -> Result<u64> {
+    validate_id("restore id", id)?;
+    let directory = records_dir(state_dir);
+    let last = match read_number(&directory.join(SEQUENCE_FILE))? {
+        Some(last) => last,
+        // Without the counter, continue after every number already assigned.
+        None => highest_sequence(&directory)?,
+    };
+    let next = last.checked_add(1).context("restore sequence overflow")?;
+    write_number(&directory, SEQUENCE_FILE, next)?;
+    write_number(&directory, &format!("{id}.seq"), next)?;
+    Ok(next)
+}
+
+/// Publication sequence number of the record `id`. Records published before
+/// sequence numbers existed have none and get 0, so they order before every
+/// newer record.
+pub(crate) fn record_sequence(state_dir: &Path, id: &str) -> Result<u64> {
+    Ok(read_number(&sequence_path(state_dir, id)?)?.unwrap_or(0))
+}
+
+fn highest_sequence(directory: &Path) -> Result<u64> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut highest = 0;
+    for entry in entries {
+        let name = entry?.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".seq")) else {
+            continue;
+        };
+        if !id.starts_with('.') && validate_id("restore id", id).is_ok() {
+            if let Some(value) = read_number(&directory.join(&name))? {
+                highest = highest.max(value);
+            }
+        }
+    }
+    Ok(highest)
+}
+
+/// A decimal number in a small private file; `None` when it does not exist.
+fn read_number(path: &Path) -> Result<Option<u64>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.len() <= MAX_NUMBER_FILE_BYTES
+            && metadata.uid() == nix::unistd::Uid::effective().as_raw()
+            && metadata.mode() & 0o022 == 0,
+        "restore sequence file {} is unsafe",
+        path.display()
+    );
+    let mut text = String::new();
+    file.take(MAX_NUMBER_FILE_BYTES).read_to_string(&mut text)?;
+    let value = text
+        .trim()
+        .parse()
+        .with_context(|| format!("restore sequence file {} is invalid", path.display()))?;
+    Ok(Some(value))
+}
+
+fn write_number(directory: &Path, name: &str, value: u64) -> Result<()> {
+    let temporary = directory.join(format!(".{name}.tmp"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temporary)?;
+    file.write_all(format!("{value}\n").as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, directory.join(name))?;
+    sync_directory(directory)
 }
