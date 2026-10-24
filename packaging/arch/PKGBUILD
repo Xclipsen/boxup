@@ -12,7 +12,7 @@ makedepends=('rust>=1.85')
 options=('!debug')
 install=boxup.install
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('9b352dabd6d73f8683457c8397756ffbf8770074b96a14eaf6371e7a1d04919c')
+sha256sums=('55f607c11f60e0fae8df2a87d7885697dc1b1c10124393ea93e911bc2d01997e')
 
 prepare() {
   cd "$pkgname-$pkgver"
