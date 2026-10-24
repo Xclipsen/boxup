@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use super::omarchy::{LinkTarget, LiveEntry, classify_link, read_public_file, visible_entry};
+use super::omarchy::{
+    LinkTarget, LiveEntry, Viewer, classify_link, has_access_acl, read_public_file, searchable_by,
+    visible_entry,
+};
 use super::*;
 use crate::restore::test_support::{FakeArchive, FakeEntry, config, extractions, path_of};
 use crate::restore::{HomeBinding, RestoreScope, restore_in_place};
@@ -355,8 +358,14 @@ fn live_lookups_disclose_only_what_the_viewer_could_inspect() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
     symlink(&private, root.join("link")).unwrap();
     symlink(&file, private.join("file-link")).unwrap();
-    let me = Some(owner);
-    let other = Some(owner + 1);
+    let me = Some(Viewer {
+        uid: owner,
+        groups: None,
+    });
+    let other = Some(Viewer {
+        uid: owner + 1,
+        groups: None,
+    });
 
     assert_eq!(
         visible_entry(&file, me),
@@ -413,7 +422,110 @@ fn live_lookups_disclose_only_what_the_viewer_could_inspect() {
 
 fn world_searchable(path: &Path) -> bool {
     path.ancestors()
-        .all(|path| fs::metadata(path).is_ok_and(|metadata| metadata.mode() & 0o001 != 0))
+        .all(|path| fs::File::open(path).is_ok_and(|directory| searchable_by(&directory, None)))
+}
+
+/// Give `path` an access ACL with a named-user entry, as `setfacl -m u:UID:---`
+/// would. Returns false where the filesystem has no ACL support.
+fn set_named_user_acl(path: &Path, uid: u32) -> bool {
+    const UNDEFINED: u32 = u32::MAX;
+    let mut value = 2u32.to_le_bytes().to_vec();
+    for (tag, permissions, id) in [
+        (0x01u16, 7u16, UNDEFINED), // owner
+        (0x02, 0, uid),             // named user
+        (0x04, 5, UNDEFINED),       // owning group
+        (0x10, 5, UNDEFINED),       // mask
+        (0x20, 5, UNDEFINED),       // other
+    ] {
+        value.extend(tag.to_le_bytes());
+        value.extend(permissions.to_le_bytes());
+        value.extend(id.to_le_bytes());
+    }
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: both strings are NUL-terminated and the value buffer is valid
+    // for its length.
+    let result = unsafe {
+        libc::setxattr(
+            name.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if result == 0 {
+        return true;
+    }
+    let error = std::io::Error::last_os_error();
+    assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+    false
+}
+
+#[test]
+fn viewer_groups_come_from_the_user_database() {
+    let euid = nix::unistd::geteuid();
+    let context = ItemContext::new("home/alice")
+        .unwrap()
+        .with_process_owner(euid.as_raw());
+    // Unknown groups until the broker supplies them.
+    assert!(context.viewer().unwrap().groups.is_none());
+    if let Some(groups) = user_groups(euid.as_raw()) {
+        let user = nix::unistd::User::from_uid(euid).unwrap().unwrap();
+        assert!(groups.contains(&user.gid.as_raw()));
+        let context = context.with_viewer_groups(groups.clone());
+        assert_eq!(context.viewer().unwrap().groups, Some(groups.as_slice()));
+    }
+}
+
+#[test]
+fn group_members_get_group_permissions_and_acls_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("shared");
+    fs::create_dir(&directory).unwrap();
+    let metadata = fs::metadata(&directory).unwrap();
+    let (owner, group) = (metadata.uid(), metadata.gid());
+    let stranger = owner.wrapping_add(1);
+    let member: &[u32] = &[group.wrapping_add(7), group];
+    let outsider: &[u32] = &[group.wrapping_add(1)];
+    let viewer = |uid, groups| Some(Viewer { uid, groups });
+    // Opened once: the checks read the current mode from the descriptor.
+    let opened = fs::File::open(&directory).unwrap();
+    let searchable = |mode, viewer| {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
+        searchable_by(&opened, viewer)
+    };
+
+    // Group denied, others allowed: members get the group class.
+    assert!(!searchable(0o705, viewer(stranger, Some(member))));
+    assert!(searchable(0o705, viewer(stranger, Some(outsider))));
+    assert!(searchable(0o705, viewer(owner, Some(member))));
+    // Unknown membership and everyone need both classes.
+    assert!(!searchable(0o705, viewer(stranger, None)));
+    assert!(!searchable(0o705, None));
+    // Group allowed, others denied.
+    assert!(searchable(0o750, viewer(stranger, Some(member))));
+    assert!(!searchable(0o750, viewer(stranger, Some(outsider))));
+    assert!(!searchable(0o750, viewer(stranger, None)));
+    assert!(searchable(0o755, viewer(stranger, None)));
+    assert!(searchable(0o755, None));
+    // The owner gets the owner class, even where others may search.
+    assert!(!searchable(0o055, viewer(owner, Some(member))));
+
+    // An ACL may deny a named user or group that the mode bits would allow:
+    // nobody but the owner gets a disclosure through such a directory.
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!has_access_acl(&opened));
+    if set_named_user_acl(&directory, owner) {
+        assert!(has_access_acl(&opened));
+        assert!(!searchable_by(&opened, viewer(stranger, Some(outsider))));
+        assert!(!searchable_by(&opened, viewer(stranger, Some(member))));
+        assert!(!searchable_by(&opened, None));
+        assert!(searchable_by(&opened, viewer(owner, None)));
+        let file = directory.join("public.json");
+        fs::write(&file, "{}").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_public_file(&file, 1024).unwrap().is_none());
+    }
 }
 
 fn public_package() -> (tempfile::TempDir, PathBuf) {
@@ -480,6 +592,23 @@ fn public_file_reader_refuses_private_files_fifos_and_oversized_files() {
     fs::write(&private, "{}").unwrap();
     fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(read_public_file(&private, 1024).unwrap().is_none());
+    // Readable by others but not by the group: not every user may read it.
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o604)).unwrap();
+    assert!(read_public_file(&private, 1024).unwrap().is_none());
+    let hidden = plugin.join("group-denied");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("manifest.json"), "{}").unwrap();
+    fs::set_permissions(
+        hidden.join("manifest.json"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o705)).unwrap();
+    assert!(
+        read_public_file(&hidden.join("manifest.json"), 1024)
+            .unwrap()
+            .is_none()
+    );
     let fifo = plugin.join("fifo.json");
     let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: `name` is a valid NUL-terminated path and the mode has no invalid bits.

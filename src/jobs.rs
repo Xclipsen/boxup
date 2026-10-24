@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Instant;
@@ -363,7 +363,14 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
             (&self.config.backup.cache_dir, true),
             (&self.config.restore.staging_dir, true),
             (&self.config.index.path, false),
-            (&self.config.backup.state_dir.join("boxup.lock"), false),
+            (&self.config.backup.state_dir.join(LOCK_FILE), false),
+            (&self.config.backup.state_dir.join(LEGACY_LOCK_FILE), false),
+            (&self.config.backup.state_dir.join(INTENT_LOCK_FILE), false),
+            (&self.config.backup.state_dir.join(ACTIVITY_FILE), false),
+            (
+                &self.config.backup.state_dir.join(AUTOMATION_LOCK_FILE),
+                false,
+            ),
             (&self.config.backup.state_dir.join("setup-mode"), false),
             (
                 &self
@@ -711,13 +718,31 @@ pub enum LockMode {
     Exclusive,
 }
 
-/// The repository lock of a profile's state directory.
-const LOCK_FILE: &str = "boxup.lock";
+/// The repository lock of a profile's state directory. Only the owner of the
+/// state directory (root for system profiles) ever opens it: `flock` ignores
+/// the open mode, so any process that could open it, even read-only, could
+/// hold it exclusively and stall every backup and restore. Lock files that
+/// another user could open are refused.
+const LOCK_FILE: &str = "repository.lock";
+/// The repository lock of Boxup 0.2.0 and earlier. `setup-profile` gave the
+/// desktop user read access to it, so it is no longer used by anything.
+const LEGACY_LOCK_FILE: &str = "boxup.lock";
 /// Writer intent: a writer holds it exclusively while it waits for, and
 /// takes, the repository lock; new shared holders take it shared without
 /// waiting and yield while a writer waits, so restores and previews cannot
 /// starve backups.
 const INTENT_LOCK_FILE: &str = "boxup-intent.lock";
+/// Status signal for unprivileged readers (the desktop user's
+/// `boxup status`/`boxup ui status`). A writer holding the repository lock
+/// also holds an open-file-description read lock on its first byte. Readers
+/// may open the file read-only (mode 0644) and only test for that lock with
+/// `F_OFD_GETLK`. The owner only ever takes read locks on it, which a
+/// reader's read locks never conflict with, and a read-only descriptor
+/// cannot take a write lock, so no reader can block the owner. `flock`
+/// locks on it are independent of these record locks.
+const ACTIVITY_FILE: &str = "activity.lock";
+/// Root-only lock that serializes `setup-automation` runs.
+const AUTOMATION_LOCK_FILE: &str = "automation.lock";
 
 /// Shared repository locks this process holds, by lock path. A nested shared
 /// acquisition belongs to an operation that already holds the lock (a
@@ -730,6 +755,8 @@ pub struct LocalLock {
     file: File,
     /// Lock path of a shared lock, registered in [`SHARED_HOLDS`].
     shared: Option<PathBuf>,
+    /// A writer's read lock on [`ACTIVITY_FILE`]; closing it releases it.
+    _activity: Option<File>,
 }
 
 impl LocalLock {
@@ -778,20 +805,25 @@ impl LocalLock {
     }
 
     /// Writer: intent lock (kept in `intent` across polling attempts), then
-    /// the repository lock, then release the intent.
+    /// the repository lock, then release the intent and mark the activity.
     fn acquire_exclusive(state_dir: &Path, intent: &mut Option<File>) -> Result<Self> {
         create_private_dir(state_dir)?;
         if intent.is_none() {
             let path = state_dir.join(INTENT_LOCK_FILE);
-            let file = open_lock_file(&path, true)?;
+            let file = open_lock_file(&path)?;
             try_flock(&file, libc::LOCK_EX, &path)?;
             *intent = Some(file);
         }
         let path = state_dir.join(LOCK_FILE);
-        let file = open_lock_file(&path, true)?;
+        let file = open_lock_file(&path)?;
         try_flock(&file, libc::LOCK_EX, &path)?;
         *intent = None;
-        Ok(Self { file, shared: None })
+        let activity = hold_activity(state_dir)?;
+        Ok(Self {
+            file,
+            shared: None,
+            _activity: Some(activity),
+        })
     }
 
     /// Reader: intent lock shared without waiting (refused while a writer
@@ -807,57 +839,42 @@ impl LocalLock {
             None
         } else {
             let intent_path = state_dir.join(INTENT_LOCK_FILE);
-            match open_lock_file(&intent_path, false) {
-                Ok(file) => {
-                    try_flock(&file, libc::LOCK_SH, &intent_path)?;
-                    Some(file)
-                }
-                // The desktop user's cache reads may read the repository lock
-                // (ACL from setup-profile) but not the root-only intent lock.
-                // They never run Borg and hold the lock only briefly.
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::PermissionDenied
-                        && !nix::unistd::Uid::effective().is_root() =>
-                {
-                    None
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("failed to open {}", intent_path.display()));
-                }
-            }
+            let file = open_lock_file(&intent_path)?;
+            try_flock(&file, libc::LOCK_SH, &intent_path)?;
+            Some(file)
         };
-        let file = open_lock_file(&path, false)?;
+        let file = open_lock_file(&path)?;
         try_flock(&file, libc::LOCK_SH, &path)?;
         drop(intent);
         *holds.entry(path.clone()).or_default() += 1;
         Ok(Self {
             file,
             shared: Some(path),
+            _activity: None,
         })
     }
 
+    /// Whether a writer (an exclusive operation) holds the repository lock.
+    /// The owner of the state directory tests the lock itself. Any other
+    /// user, such as the desktop user reading a root profile's state through
+    /// its browse descriptor, never opens it and tests [`ACTIVITY_FILE`].
     pub fn is_held(state_dir: &Path) -> Result<bool> {
+        Self::is_held_as(state_dir, nix::unistd::geteuid().as_raw())
+    }
+
+    fn is_held_as(state_dir: &Path, euid: u32) -> Result<bool> {
         let path = state_dir.join(LOCK_FILE);
-        let file = match OpenOptions::new().read(true).open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        // SAFETY: flock only reads the valid descriptor and does not retain any pointer.
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-        if result == 0 {
-            // SAFETY: the descriptor remains valid for this call.
-            unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.uid() == euid => writer_holds_lock(&path),
+            Ok(_) => writer_activity_observed(state_dir),
+            // No writer of this Boxup version ever ran.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                writer_activity_observed(state_dir)
             }
-            return Ok(false);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Ok(true)
-        } else {
-            Err(error).with_context(|| format!("failed to inspect {}", path.display()))
+            Err(error) => {
+                Err(error).with_context(|| format!("failed to inspect {}", path.display()))
+            }
         }
     }
 }
@@ -882,34 +899,133 @@ impl Drop for LocalLock {
     }
 }
 
-/// Open a lock file without following a final symlink. Writers create it
-/// root-only; readers open the repository lock read-only first, because the
-/// desktop user may only read it.
-fn open_lock_file(path: &Path, writer: bool) -> std::io::Result<File> {
-    let create = || {
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-    };
-    if writer {
-        return create();
-    }
-    OpenOptions::new()
+/// Open (or create) a lock file of the state directory's owner without
+/// following a final symlink. It must stay a private regular file of the
+/// current user: a lock file that another user could open could be held by
+/// that user, so it is refused instead of used.
+fn open_lock_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    let metadata = file.metadata()?;
+    // With an access ACL the group class bits are its mask, so private mode
+    // bits also prove that no named ACL entry grants access.
+    ensure!(
+        metadata.is_file()
+            && metadata.uid() == nix::unistd::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0,
+        "{} must be a private regular file of the current user; remove it while no Boxup operation runs",
+        path.display()
+    );
+    Ok(file)
+}
+
+/// The owner's test: a shared `flock` attempt fails only while a writer
+/// holds the lock.
+fn writer_holds_lock(path: &Path) -> Result<bool> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
-        .or_else(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                create()
-            } else {
-                Err(error)
-            }
-        })
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    // SAFETY: flock only reads the valid descriptor and does not retain any pointer.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    if result == 0 {
+        // SAFETY: the descriptor remains valid for this call.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        return Ok(false);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(true)
+    } else {
+        Err(error).with_context(|| format!("failed to inspect {}", path.display()))
+    }
+}
+
+/// Byte 0 of [`ACTIVITY_FILE`] as an open-file-description record lock.
+fn activity_record(kind: libc::c_int) -> libc::flock {
+    // SAFETY: `flock` is a plain C struct for which all-zero bytes are valid;
+    // the F_OFD_* commands require a zero `l_pid`.
+    let mut record: libc::flock = unsafe { std::mem::zeroed() };
+    record.l_type = kind as libc::c_short;
+    record.l_whence = libc::SEEK_SET as libc::c_short;
+    record.l_start = 0;
+    record.l_len = 1;
+    record
+}
+
+/// Mark a writer as active for unprivileged status readers. The mark lasts
+/// until the returned descriptor is closed, also when the process dies.
+fn hold_activity(state_dir: &Path) -> Result<File> {
+    let path = state_dir.join(ACTIVITY_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.uid() == nix::unistd::geteuid().as_raw()
+            && metadata.nlink() == 1,
+        "{} must be a regular file of the current user",
+        path.display()
+    );
+    // Readable for status readers, writable (and so write-lockable) only by
+    // the owner. Services run with UMask=0077, so set the mode explicitly.
+    if metadata.mode() & 0o7777 != 0o644 {
+        file.set_permissions(fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("failed to set the mode of {}", path.display()))?;
+    }
+    let record = activity_record(libc::F_RDLCK);
+    // SAFETY: fcntl reads the valid descriptor and the initialized record.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &record) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to mark activity in {}", path.display()));
+    }
+    Ok(file)
+}
+
+/// The unprivileged test: open [`ACTIVITY_FILE`] read-only and ask whether
+/// a write lock on its first byte would conflict, without taking any lock.
+fn writer_activity_observed(state_dir: &Path) -> Result<bool> {
+    let path = state_dir.join(ACTIVITY_FILE);
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "{} must be a regular file",
+        path.display()
+    );
+    let mut record = activity_record(libc::F_WRLCK);
+    // SAFETY: fcntl reads the valid descriptor and fills the initialized record.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut record) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to inspect {}", path.display()));
+    }
+    Ok(record.l_type != libc::F_UNLCK as libc::c_short)
 }
 
 /// Non-blocking `flock`. A held lock fails with `WouldBlock` and the
@@ -2384,7 +2500,13 @@ mod tests {
 
     /// A shared repository lock held by another process (a running restore).
     fn foreign_shared_hold(state_dir: &Path) -> File {
-        let file = File::create(state_dir.join(LOCK_FILE)).unwrap();
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(state_dir.join(LOCK_FILE))
+            .unwrap();
         // SAFETY: flock only reads the valid descriptor.
         assert_eq!(
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
@@ -2491,6 +2613,156 @@ mod tests {
             }
             assert!(!target.exists());
         }
+
+        // The activity file is readable by design, but never followed either.
+        let state = tempfile::tempdir().unwrap();
+        let target = state.path().join("target");
+        std::os::unix::fs::symlink(&target, state.path().join(ACTIVITY_FILE)).unwrap();
+        assert!(LocalLock::acquire(state.path(), LockMode::Exclusive).is_err());
+        assert!(!target.exists());
+        assert!(writer_activity_observed(state.path()).is_err());
+    }
+
+    /// What the desktop user can do with a file it may read: `flock` works
+    /// on read-only descriptors, even exclusively.
+    fn reader_flock(path: &Path) -> File {
+        let file = File::open(path).unwrap();
+        // SAFETY: flock only reads the valid descriptor.
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        file
+    }
+
+    #[test]
+    fn setup_scripts_keep_lock_files_root_only() {
+        let profile = include_str!("../scripts/setup-profile.sh");
+        assert!(profile.contains(&format!("\nlock=\"/var/lib/boxup/$profile/{LOCK_FILE}\"\n")));
+        assert!(profile.contains(&format!(
+            "\nlegacy_lock=\"/var/lib/boxup/$profile/{LEGACY_LOCK_FILE}\"\n"
+        )));
+        assert!(profile.contains(&format!(
+            "\nactivity=\"/var/lib/boxup/$profile/{ACTIVITY_FILE}\"\n"
+        )));
+        assert!(profile.contains("\ninstall -m 0600 -o root -g root /dev/null \"$lock\"\n"));
+        assert!(profile.contains("\ninstall -m 0644 -o root -g root /dev/null \"$activity\"\n"));
+        // The browse user gets search access to the state directory only;
+        // no lock file ever carries an ACL entry for it.
+        let acl_lines: Vec<_> = profile
+            .lines()
+            .filter(|line| line.contains("setfacl"))
+            .collect();
+        assert!(!acl_lines.is_empty());
+        for line in acl_lines {
+            for name in ["$lock", "$legacy_lock", "$activity", ".lock"] {
+                assert!(!line.contains(name), "{line}");
+            }
+        }
+        let automation = include_str!("../scripts/setup-automation.sh");
+        assert!(automation.contains(&format!(
+            "\nautomation_lock=\"$state_dir/{AUTOMATION_LOCK_FILE}\"\n"
+        )));
+    }
+
+    #[test]
+    fn lock_files_another_user_could_open_are_refused() {
+        for name in [LOCK_FILE, INTENT_LOCK_FILE] {
+            for mode in [0o640, 0o604] {
+                let state = tempfile::tempdir().unwrap();
+                let path = state.path().join(name);
+                fs::write(&path, b"").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                for lock in [LockMode::Shared, LockMode::Exclusive] {
+                    let error = LocalLock::acquire(state.path(), lock).err().unwrap();
+                    assert!(!is_would_block(&error), "{name}");
+                    assert!(error.to_string().contains("private regular file"), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unprivileged_readers_cannot_block_the_repository_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        drop(LocalLock::acquire(temp.path(), LockMode::Exclusive).unwrap());
+
+        // Installations from Boxup 0.2.0 gave the desktop user a read ACL on
+        // `boxup.lock`. Holding it exclusively no longer blocks anything.
+        let legacy = temp.path().join(LEGACY_LOCK_FILE);
+        fs::write(&legacy, b"").unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o640)).unwrap();
+        let _legacy_hold = reader_flock(&legacy);
+
+        // The activity file is the only state the reader may open. Its
+        // `flock` is unrelated, and a read-only descriptor can only take
+        // record read locks, which never conflict with the writer's.
+        let activity = temp.path().join(ACTIVITY_FILE);
+        assert_eq!(
+            fs::symlink_metadata(&activity).unwrap().mode() & 0o7777,
+            0o644
+        );
+        let reader = reader_flock(&activity);
+        let write = activity_record(libc::F_WRLCK);
+        // SAFETY: fcntl reads the valid descriptor and the initialized record.
+        assert_ne!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_OFD_SETLK, &write) },
+            0
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        let read = activity_record(libc::F_RDLCK);
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_OFD_SETLK, &read) },
+            0
+        );
+
+        let writer = LocalLock::acquire(temp.path(), LockMode::Exclusive).unwrap();
+        drop(writer);
+        let reader_lock = LocalLock::acquire(temp.path(), LockMode::Shared).unwrap();
+        drop(reader_lock);
+        drop(reader);
+    }
+
+    #[test]
+    fn unprivileged_status_sees_writer_activity_without_the_repository_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let me = nix::unistd::geteuid().as_raw();
+        let desktop_user = me.wrapping_add(1);
+        assert!(!LocalLock::is_held_as(temp.path(), desktop_user).unwrap());
+
+        let writer = LocalLock::acquire(temp.path(), LockMode::Exclusive).unwrap();
+        // The reader never opens the repository lock: make it unopenable.
+        let lock = temp.path().join(LOCK_FILE);
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(LocalLock::is_held_as(temp.path(), desktop_user).unwrap());
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(LocalLock::is_held(temp.path()).unwrap());
+        drop(writer);
+        assert!(!LocalLock::is_held_as(temp.path(), desktop_user).unwrap());
+        assert!(!LocalLock::is_held(temp.path()).unwrap());
+
+        // Shared holders (restores) are not writers, as before.
+        let reader = LocalLock::acquire(temp.path(), LockMode::Shared).unwrap();
+        assert!(!LocalLock::is_held_as(temp.path(), desktop_user).unwrap());
+        assert!(!LocalLock::is_held(temp.path()).unwrap());
+        drop(reader);
+
+        // Services create files with UMask=0077; the writer restores the
+        // readable mode.
+        let activity = temp.path().join(ACTIVITY_FILE);
+        fs::set_permissions(&activity, fs::Permissions::from_mode(0o600)).unwrap();
+        let writer = LocalLock::acquire(temp.path(), LockMode::Exclusive).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&activity).unwrap().mode() & 0o7777,
+            0o644
+        );
+        assert!(LocalLock::is_held_as(temp.path(), desktop_user).unwrap());
+        drop(writer);
+        assert!(!LocalLock::is_held_as(temp.path(), desktop_user).unwrap());
     }
 
     #[test]

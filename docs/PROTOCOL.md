@@ -134,6 +134,13 @@ location is removed), `index_usable`, `operation_active`,
 `estimated_backup_seconds`, `latest_backup_attempt`, `running_jobs`, `jobs`,
 `automatic_backups` and `background_indexing`.
 
+`operation_active` is true while an exclusive operation, such as a backup,
+index refresh, maintenance or repository check, holds the repository lock;
+`running_jobs` is empty otherwise. The brokers test the root-only repository lock itself. The
+local `boxup ui status` of the desktop user never opens that lock: it tests
+whether the operation holds a record lock on the readable
+`/var/lib/boxup/HOST/activity.lock`, without taking a lock.
+
 ### `snapshots`
 
 Cached snapshot list, newest first: `[{"id", "name", "start", "end", "hostname", "username"}]`.
@@ -177,9 +184,14 @@ waiting. Response: `{"accepted": true}`.
 
 Runs the fixed automation helper. Response: `{"enabled": true}`. Disabling
 records the administrator's decision as the root-owned marker
-`/var/lib/boxup/HOST/automation-disabled`; only a successful enable removes it.
-While the marker exists, the session broker refuses `enabled: true` with
-`admin_required`, so only an administrator can turn automation back on.
+`/var/lib/boxup/HOST/automation-disabled`; only a successful administrator
+enable removes it. The session broker runs
+`setup-automation HOST enable --unless-admin-disabled`, which refuses while the
+marker exists (exit status 3, answered with `admin_required`), so only an
+administrator can turn automation back on. Every helper run holds the root-only
+lock `/var/lib/boxup/HOST/automation.lock` from start to end and the session
+check happens under it, so a session enable can neither remove the marker of a
+concurrent disable nor roll its timers back.
 
 ### `restore_copy`
 

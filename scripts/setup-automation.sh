@@ -2,9 +2,16 @@
 set -eu
 
 usage() {
-  printf '%s\n' 'Usage: setup-automation HOST enable|disable' >&2
+  printf '%s\n' 'Usage: setup-automation HOST enable [--unless-admin-disabled] | HOST disable' >&2
   exit 2
 }
+
+# Exit status of `enable --unless-admin-disabled` while an administrator's
+# disable is recorded; the session broker reports it as admin_required.
+admin_disabled_status=3
+# Seconds to wait for a concurrent automation change.
+automation_lock_wait=60
+flock_path=/usr/bin/flock
 
 fail() {
   printf '%s\n' "$1" >&2
@@ -52,7 +59,7 @@ case "$test_marker" in
   *) fail 'BOXUP_AUTOMATION_TEST_ONLY must be unset or 1.' ;;
 esac
 
-[ "$#" -eq 2 ] || usage
+[ "$#" -eq 2 ] || [ "$#" -eq 3 ] || usage
 profile=$1
 action=$2
 case "$profile" in
@@ -62,9 +69,19 @@ case "$action" in
   enable|disable) ;;
   *) usage ;;
 esac
+# The passwordless session broker enables only with this flag, so the
+# administrator's disable is checked under the same lock as every change.
+unless_admin_disabled=false
+if [ "$#" -eq 3 ]; then
+  if [ "$action" != enable ] || [ "$3" != --unless-admin-disabled ]; then
+    usage
+  fi
+  unless_admin_disabled=true
+fi
 
 [ -x "$systemctl_path" ] || fail 'Required systemctl executable is unavailable.'
 [ -x "$boxup_root_path" ] || fail 'Required boxup-root executable is unavailable.'
+[ -x "$flock_path" ] || fail 'Required flock executable is unavailable.'
 
 config="$config_dir/$profile.toml"
 state_dir="$state_root/$profile"
@@ -83,6 +100,46 @@ canonical_config=$(realpath -e -- "$config") || fail 'Could not canonicalize the
 profile_mode=$(stat -c %a "$config")
 [ $((0$profile_mode & 0022)) -eq 0 ] || \
   fail 'The system profile must not be group or other writable.'
+
+# Serialize whole runs: otherwise a session enable that already passed its
+# marker check could remove a concurrent administrator disable's marker or
+# roll its timers back. The lock is a root-only regular file in the
+# root-only state directory; the descriptor is checked to be that file, so a
+# link is never followed. Descriptor 9 stays open until the helper exits.
+automation_lock="$state_dir/automation.lock"
+acquire_automation_lock() {
+  if [ -L "$state_dir" ] || { [ -e "$state_dir" ] && [ ! -d "$state_dir" ]; }; then
+    return 1
+  fi
+  if [ ! -d "$state_dir" ]; then
+    mkdir -m 0700 -- "$state_dir" || return 1
+  fi
+  if [ -L "$automation_lock" ]; then
+    return 1
+  fi
+  if [ ! -e "$automation_lock" ]; then
+    (umask 077 && : >>"$automation_lock") || return 1
+  fi
+  if [ ! -f "$automation_lock" ] || [ -L "$automation_lock" ]; then
+    return 1
+  fi
+  exec 9<"$automation_lock"
+  [ ! -L "$automation_lock" ] || return 1
+  lock_identity=$(stat -c '%d:%i' -- "$automation_lock") || return 1
+  [ "$(stat -L -c '%d:%i' -- "/proc/$$/fd/9")" = "$lock_identity" ] || return 1
+  [ "$(stat -c %u -- "$automation_lock")" -eq "$required_owner" ] || return 1
+  lock_mode=$(stat -c %a -- "$automation_lock") || return 1
+  [ $((0$lock_mode & 0077)) -eq 0 ] || return 1
+  "$flock_path" -x -w "$automation_lock_wait" 9
+}
+acquire_automation_lock || \
+  fail 'Could not lock the automation state; another automation change may still be running.'
+
+if [ "$unless_admin_disabled" = true ] && \
+   { [ -e "$disabled_marker" ] || [ -L "$disabled_marker" ]; }; then
+  printf '%s\n' 'An administrator disabled automation; only an administrator can enable it again.' >&2
+  exit "$admin_disabled_status"
+fi
 if [ "$action" = enable ]; then
   if [ -L "$validation_marker" ] || [ -e "$validation_marker" ]; then
     fail 'Run a successful live snapshot validation before enabling automation.'

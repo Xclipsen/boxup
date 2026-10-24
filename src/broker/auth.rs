@@ -1,6 +1,7 @@
 //! Trust anchors of the brokers: the root-owned system profile, pkexec's
-//! caller UID, the administrator-provisioned desktop-user rule, the
-//! administrator's automation decision and the per-user session request lock.
+//! caller UID, the administrator-provisioned desktop-user rule and the
+//! per-user session request lock. The administrator's automation decision is
+//! checked by `setup-automation` itself (see [`super::AutomationChange`]).
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -94,30 +95,6 @@ pub fn bind_pkexec_restore_home(
         UiRefusal::InvalidRequest("the restore home must be the caller's home directory")
     );
     Ok(home)
-}
-
-/// Written by `setup-automation disable` into the profile's state directory
-/// and removed by `setup-automation enable`.
-pub const AUTOMATION_DISABLED_MARKER: &str = "automation-disabled";
-
-/// A session may turn automation on only while no administrator turned it off.
-/// The marker is inspected without following links. The state directory is
-/// root-only, so any entry there was placed by root: a marker that is not the
-/// expected regular file also refuses (fail closed). Refusals are
-/// `admin_required`, so clients can offer the administrator broker.
-pub fn ensure_automation_not_disabled(state_dir: &Path) -> Result<()> {
-    let marker = state_dir.join(AUTOMATION_DISABLED_MARKER);
-    let metadata = match fs::symlink_metadata(&marker) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("failed to inspect the automation marker"),
-    };
-    let reason = if metadata.is_file() && metadata.uid() == 0 {
-        "an administrator disabled automation"
-    } else {
-        "the automation marker is not a root-owned regular file"
-    };
-    Err(anyhow::Error::new(UiRefusal::AdminRequired).context(reason))
 }
 
 /// Runtime directory of the per-user session request locks.

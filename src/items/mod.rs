@@ -286,6 +286,16 @@ impl ResolvedItem {
     }
 }
 
+/// The primary and supplementary group IDs of `uid` from the user and group
+/// databases, or `None` when they cannot be determined.
+pub fn user_groups(uid: u32) -> Option<Vec<u32>> {
+    use nix::unistd::{Uid, User, getgrouplist};
+    let user = User::from_uid(Uid::from_raw(uid)).ok()??;
+    let name = std::ffi::CString::new(user.name.as_bytes()).ok()?;
+    let groups = getgrouplist(&name, user.gid).ok()?;
+    Some(groups.into_iter().map(|group| group.as_raw()).collect())
+}
+
 /// Where items live and how running applications are detected.
 #[derive(Debug, Clone)]
 pub struct ItemContext {
@@ -293,6 +303,8 @@ pub struct ItemContext {
     custom: Vec<ItemDefinition>,
     proc_root: PathBuf,
     process_owner: Option<u32>,
+    /// The process owner's primary and supplementary groups, when known.
+    viewer_groups: Option<Vec<u32>>,
 }
 
 impl ItemContext {
@@ -305,6 +317,7 @@ impl ItemContext {
             custom: Vec::new(),
             proc_root: PathBuf::from("/proc"),
             process_owner: None,
+            viewer_groups: None,
         })
     }
 
@@ -343,10 +356,26 @@ impl ItemContext {
         Ok(self)
     }
 
-    /// Count only processes of this user as running.
+    /// Count only processes of this user as running. Live lookups disclose
+    /// only what this user could inspect.
     pub fn with_process_owner(mut self, uid: u32) -> Self {
         self.process_owner = Some(uid);
         self
+    }
+
+    /// The process owner's primary and supplementary group IDs (see
+    /// [`user_groups`]). Without them, live lookups through directories the
+    /// user does not own require both group and other permission.
+    pub fn with_viewer_groups(mut self, groups: Vec<u32>) -> Self {
+        self.viewer_groups = Some(groups);
+        self
+    }
+
+    fn viewer(&self) -> Option<omarchy::Viewer<'_>> {
+        self.process_owner.map(|uid| omarchy::Viewer {
+            uid,
+            groups: self.viewer_groups.as_deref(),
+        })
     }
 
     /// Scan another proc tree, for tests.

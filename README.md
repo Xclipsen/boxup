@@ -128,6 +128,27 @@ profile and use `-` instead of the maintenance-key argument. The helper creates
 root-only credentials and a secret-free browse descriptor for the selected user.
 It still does not initialize anything or enable timers.
 
+The browse user may read the browsing index and search, but not list, the
+profile's state directory `/var/lib/boxup/HOST`. The repository lock
+`repository.lock` there stays root-only: `flock` also works on read-only
+descriptors, so a user who could open it could hold it and stall every backup
+and restore. Unprivileged `boxup status` and `boxup ui status` instead test
+`activity.lock` (mode 0644), on which a running backup, index refresh or other
+exclusive operation holds a record read lock; the test only asks whether such
+a lock exists and takes none itself. Cached reads of the browse user
+(`boxup snapshots`, `ls`, `search`, `versions`) use SQLite read transactions
+only, so they no longer report a busy repository while a backup runs.
+
+Profiles created by Boxup 0.2.0 or earlier gave the browse user a read ACL on
+the old lock file `/var/lib/boxup/HOST/boxup.lock`. Newer versions no longer use
+that file, so the ACL is harmless and re-running `setup-profile` is not needed.
+Upgrade while no Boxup operation runs, because an operation still running from
+the old version uses the old lock file. Afterwards the old file may be removed:
+
+```sh
+sudo rm /var/lib/boxup/HOST/boxup.lock
+```
+
 The setup also installs one exact sudoers rule for that user and profile. It
 permits only this passwordless command:
 
@@ -402,6 +423,10 @@ Use `boxup automation disable` to stop unattended repository writes and
 background index reads. Both CLI commands authenticate through Polkit; the
 desktop panel may enable automation without a password but never disable it,
 and after `boxup automation disable` only an administrator can enable it again.
+Automation changes run one at a time under the root-only lock
+`/var/lib/boxup/HOST/automation.lock`, and the panel's enable checks the
+administrator's decision under that lock, so a disable that runs at the same
+time always wins.
 Desktop profiles use a due-based timer, suitable for machines that are not always online;
 with the friendly default, one backup becomes due every 24 hours and is started
 after the computer is next available. Server profiles use a calendar timer.

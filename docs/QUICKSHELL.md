@@ -21,6 +21,9 @@ and error codes are specified in [UI Protocol](PROTOCOL.md).
 Install a normal Boxup browse descriptor for the desktop user with
 `setup-profile`; it also writes the desktop-user rule the session broker
 requires. Read-only panel operations then use `boxup ui` and never contact Borg.
+They never open the root-only repository lock either, so no desktop process
+can stall backups or restores; `boxup ui status` reports `operation_active`
+from the readable activity file instead (see [UI Protocol](PROTOCOL.md)).
 Backup and index refresh triggers are queued as durable systemd units, so
 closing or reloading Quickshell does not cancel them.
 
