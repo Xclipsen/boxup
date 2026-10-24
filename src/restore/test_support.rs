@@ -72,6 +72,7 @@ pub fn config(root: &Path) -> Config {
         notifications: NotificationsConfig {
             enabled: false,
             discord_webhook_file: None,
+            ..Default::default()
         },
         docker: DockerConfig {
             enabled: false,

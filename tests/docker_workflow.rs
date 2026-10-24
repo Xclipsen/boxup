@@ -735,6 +735,7 @@ printf '%s\n' "$*" >>'{}'
         notifications: NotificationsConfig {
             enabled: false,
             discord_webhook_file: None,
+            ..Default::default()
         },
         docker: DockerConfig {
             enabled: true,

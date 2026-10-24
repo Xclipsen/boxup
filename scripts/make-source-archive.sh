@@ -79,6 +79,8 @@ packaging/systemd/boxup-index-due@.service
 packaging/systemd/boxup-index@.timer
 packaging/systemd/boxup-maintenance@.service
 packaging/systemd/boxup-maintenance@.timer
+packaging/systemd/boxup-rehearse@.service
+packaging/systemd/boxup-rehearse@.timer
 scripts/bootstrap.sh
 scripts/check-rust-version.sh
 scripts/make-source-archive.sh
@@ -103,6 +105,7 @@ src/index/storage.rs
 src/jobs.rs
 src/lib.rs
 src/pipe.rs
+src/rehearsal.rs
 src/restore.rs
 src/setup.rs
 src/ui.rs
