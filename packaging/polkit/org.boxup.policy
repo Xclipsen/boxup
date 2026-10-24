@@ -36,6 +36,17 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/boxup/boxup-remote</annotate>
     <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
   </action>
+  <action id="org.boxup.session-broker">
+    <description>Run a Boxup desktop operation confined to your own home</description>
+    <message>Authorization is required to run this Boxup operation</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/boxup/boxup-session</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
   <action id="org.boxup.setup-automation">
     <description>Enable or disable Boxup backup automation</description>
     <message>Authentication is required to change Boxup backup automation</message>

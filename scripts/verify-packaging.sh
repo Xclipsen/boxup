@@ -67,6 +67,8 @@ grep -Fq "'python-pyfuse3'" "$pkgbuild"
 grep -Fq "'sqlite'" "$pkgbuild"
 grep -Fq 'install -Dm755 scripts/setup-profile.sh' "$pkgbuild"
 grep -Fq 'install -Dm755 target/release/boxup-remote' "$pkgbuild"
+grep -Fq 'install -Dm755 target/release/boxup-session "$pkgdir/usr/lib/boxup/boxup-session"' "$pkgbuild"
+grep -Fq 'docs/PROTOCOL.md' "$pkgbuild"
 grep -Fq 'docs/QUICKSHELL.md' "$pkgbuild"
 grep -Fq 'install -Dm755 scripts/setup-backup-sudo.sh' "$pkgbuild"
 grep -Fq 'install -Dm755 scripts/setup-automation.sh' "$pkgbuild"
@@ -91,6 +93,8 @@ grep -Fqx 'override_dh_installsystemd:' "$debian_rules"
 grep -Fqx '	dh_installsystemd --no-enable --no-start' "$debian_rules"
 grep -Fq 'install -Dm755 scripts/setup-profile.sh' "$debian_rules"
 grep -Fq 'install -Dm755 target/release/boxup-remote' "$debian_rules"
+grep -Fq 'install -Dm755 target/release/boxup-session debian/boxup/usr/lib/boxup/boxup-session' "$debian_rules"
+grep -Fq 'docs/PROTOCOL.md' "$debian_rules"
 grep -Fq 'install -Dm755 scripts/setup-backup-sudo.sh' "$debian_rules"
 grep -Fq 'install -Dm755 scripts/setup-automation.sh' "$debian_rules"
 grep -Fq 'sh tests/setup-automation.sh' "$debian_rules"
@@ -121,6 +125,35 @@ grep -Fq 'org.boxup.setup-automation' "$project_dir/packaging/polkit/org.boxup.p
 grep -Fq '<allow_active>auth_admin</allow_active>' "$project_dir/packaging/polkit/org.boxup.policy"
 grep -Fq '<annotate key="org.freedesktop.policykit.exec.path">/usr/lib/boxup/setup-automation</annotate>' \
   "$project_dir/packaging/polkit/org.boxup.policy"
+python3 - "$project_dir/packaging/polkit/org.boxup.policy" <<'PY'
+import sys
+import xml.etree.ElementTree as ElementTree
+
+# Only the home-confined session broker may run without authentication.
+expected = {
+    "org.boxup.run-fixed-helper": ("/usr/lib/boxup/boxup-root", "auth_admin"),
+    "org.boxup.setup-profile": ("/usr/lib/boxup/setup-profile", "auth_admin"),
+    "org.boxup.run-ui-broker": ("/usr/lib/boxup/boxup-remote", "auth_admin"),
+    "org.boxup.session-broker": ("/usr/lib/boxup/boxup-session", "yes"),
+    "org.boxup.setup-automation": ("/usr/lib/boxup/setup-automation", "auth_admin"),
+}
+actions = {}
+for action in ElementTree.parse(sys.argv[1]).getroot().findall("action"):
+    annotations = {node.get("key"): node.text for node in action.findall("annotate")}
+    defaults = action.find("defaults")
+    if (
+        defaults.findtext("allow_any") != "no"
+        or defaults.findtext("allow_inactive") != "no"
+        or annotations.get("org.freedesktop.policykit.exec.allow_gui") != "false"
+    ):
+        raise SystemExit(f"Polkit action {action.get('id')} is not restricted to active sessions.")
+    actions[action.get("id")] = (
+        annotations.get("org.freedesktop.policykit.exec.path"),
+        defaults.findtext("allow_active"),
+    )
+if actions != expected:
+    raise SystemExit(f"Unexpected Polkit actions: {actions}")
+PY
 
 grep -Fq "\"\$boxup_root_path\" --config \"\$config\" print-schedule" "$automation"
 grep -Fq "\"\$systemctl_path\" daemon-reload" "$automation"

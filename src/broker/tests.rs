@@ -207,6 +207,14 @@ async fn requests_are_validated_before_dispatch() {
     let parsed =
         read_request(&br#"{"protocol":1,"request_id":"r1","action":"restores"}"#[..]).unwrap();
     assert!(matches!(parsed.action, UiAction::Restores));
+    // Parameters of an action are never ignored, and actions are a closed set.
+    for unknown in [
+        &br#"{"protocol":1,"request_id":"r1","action":"restore_copy","snapshot":"s","path":"p","to":"/etc"}"#[..],
+        br#"{"protocol":1,"request_id":"r1","action":"restore_undo","id":"x","scope":"admin"}"#,
+        br#"{"protocol":1,"request_id":"r1","action":"shell"}"#,
+    ] {
+        assert!(read_request(unknown).is_err());
+    }
     assert_eq!(extractions(&archive), 0);
 }
 
