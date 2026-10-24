@@ -17,10 +17,26 @@ gueltig und wird nicht fuer Komfort aufgeweicht.
 
 Dieser Plan ersetzt den frueheren TUI-Ausbauplan. Die TUI ist im aktuellen
 Arbeitsstand entfernt; die Desktop-Oberflaeche ist das Omarchy-Plugin
-`xclipsen.boxup` (Repository `boxup-quickshell`) ueber `boxup ui` und
-`boxup-remote`.
+`xclipsen.boxup` (Repository `boxup-quickshell`) ueber `boxup ui`,
+`boxup-session` und `boxup-remote`.
 
-## Ausgangslage (Arbeitsstand 2026-10-24)
+## Gesamtstand (2026-10-24, Branch `restore-items`, Commit `eca1a66`)
+
+Phasen 0 und 1 sind umgesetzt, Phasen 2 bis 5 im Core weitgehend; offen sind vor
+allem die Plugin-Oberflaeche (Repository `boxup-quickshell`), einzelne
+Komfortfunktionen und Phase 6. `cargo test --locked`: 279 Tests gruen. Der Stand
+je Phase steht jeweils im Abschnitt "Stand". Die Nutzerdoku liegt in README.md,
+docs/RESTORE.md, docs/QUICKSHELL.md und docs/PROTOCOL.md.
+
+Entscheidung des Nutzers: Restores sollen nie nach einem Passwort fragen. Umgesetzt
+ist das fuer alles im eigenen Home ueber den Session-Broker `boxup-session`
+(Polkit `org.boxup.session-broker`, `allow_active=yes`): nur eigene Dateien,
+setuid/setgid-Bits und File-Capabilities werden entfernt, fremde Gruppen auf den
+Aufrufer abgebildet. Systempfade, Dateien anderer Benutzer, Home-Remapping und das
+Abschalten der Automatik brauchen weiterhin den Admin-Broker `boxup-remote`
+(`auth_admin`).
+
+## Ausgangslage (Arbeitsstand vor dem Umbau, 2026-10-24)
 
 Vorhanden und getestet (`cargo test`: 141 Tests gruen):
 
@@ -166,6 +182,33 @@ manuelle Auswahl.
 Abnahme: `cargo test` gruen, `scripts/verify-*.sh` gruen, keine privilegierte
 Operation ohne Aufrufer und Test.
 
+### Stand
+
+Erledigt:
+
+- 1: Der Umbau ist in logische Commits aufgeteilt (`4a6adcf` bis `eca1a66`).
+- 2: Der Root-Merge prueft geschuetzte Ziele mit `ensure_not_denied(.., false)`.
+  Der Typ-Fehler von `restore_replace` ist durch die neue In-place-Engine
+  ueberholt: Typwechsel sind jetzt bewusst erlaubt, weil die vorige Version
+  erhalten bleibt (siehe Phase 1).
+- 3: `boxup restore SNAP PATH` ohne `--to` publiziert eine Kopie unter
+  `~/Restored/Boxup/HOST/`, mit System-Profil ueber den Session-Broker (Pfade im
+  Home) oder den Admin-Broker. `--to` nutzt Fallback-Staging
+  `.boxup-restore/HOST` auf dem Ziel-Dateisystem.
+- 4: `restore-safe` und `restore-original` sind entfernt; in den Live-Zustand
+  schreibt `boxup-root` nur noch mit dem Notfall-Merge `restore-overwrite`.
+- 5: Die Broker-Logik (`src/broker/`) ist mit Fake-Backend getestet:
+  Anfragegrenzen, Kopie, Ersetzen, Historie, Scopes, Fehlercodes und redigierte
+  Journal-Diagnose. Reale Borg-Tests: `tests/cli_restore.rs`,
+  `tests/inplace_restore.rs`.
+- 6: README und docs sind auf dem neuen Stand.
+
+Offen:
+
+- Die Binaries `boxup-remote` und `boxup-session` selbst (pkexec-UID,
+  Profilpruefung, stdin/stdout) haben keine eigenen End-to-End-Tests.
+- `scripts/verify-*.sh` wurden fuer diesen Stand nicht erneut geprueft.
+
 ## Phase 1: Ordner-Restore am Originalort mit Undo
 
 ### 1. Rollback statt Loeschen
@@ -174,8 +217,9 @@ Operation ohne Aufrufer und Test.
   Staging geloescht, sondern auf demselben Dateisystem atomar in einen
   Rollback-Bereich verschoben:
   - unter dem Restore-Home: `~/Restored/Boxup/HOST/before-RESTORE_ID/PFAD`;
-  - sonst: root-only `.boxup-restore/HOST/rollback-RESTORE_ID/` am
-    Dateisystem-Wurzel.
+  - sonst (nur Admin): root-only `before-RESTORE_ID/` im Restore-Staging des
+    Ziel-Dateisystems, also `/var/lib/boxup-restore/HOST` oder
+    `.boxup-restore/HOST` an der Dateisystem-Wurzel.
 - Kein zusaetzlicher rsync-Kopierlauf, kein doppelter Platzbedarf, exakte
   Metadaten.
 
@@ -191,9 +235,10 @@ Operation ohne Aufrufer und Test.
 
 ### 3. Ordner und Mehrpfad-Items
 
-- `restore_replace` akzeptiert existierende Ordner und fehlende Ziele. Datei
-  ersetzt nur Datei, Ordner ersetzt nur Ordner; Symlink-Ziele und
-  Symlink-Eltern bleiben verboten.
+- `restore_replace` akzeptiert existierende Ordner, Dateien, Symlinks und
+  fehlende Ziele. Typwechsel (Datei, Ordner, Symlink) sind erlaubt: die vorige
+  Version bleibt erhalten und Undo tauscht sie zurueck. Symlinks werden als Links
+  ersetzt und nie verfolgt; Symlink-Eltern bleiben verboten.
 - Mehrpfad-Items: zuerst alles stagen und verifizieren, dann publizieren. Bei
   einem Fehler werden bereits publizierte Pfade aus dem Rollback
   zurueckgetauscht. Nach einem Absturz meldet der naechste Broker-Aufruf das
@@ -210,6 +255,41 @@ Abnahme:
 - Ein Fehler im zweiten Pfad eines Items hinterlaesst den Ausgangszustand.
 - Ein simulierter Abbruch nach der ersten Publikation wird beim naechsten Aufruf
   erkannt.
+
+### Stand
+
+Erledigt (`src/restore/replace.rs`, `src/restore/journal.rs`):
+
+- Austausch per `renameat2(RENAME_EXCHANGE)` bzw. `RENAME_NOREPLACE`; die vorige
+  Version wird per Rename behalten, nie automatisch geloescht. Root-only
+  Rollback-Orte heissen `before-ID` (nicht `rollback-ID`).
+- Journal `STATE/restores/ID.json` mit Zustaenden `prepared`, `publishing`,
+  `applied`, `undone`, `partial`, `failed`, `discarded`; Journal-Lock.
+- UI-Aktionen `restore_plan`, `restore_replace`, `restores`, `restore_undo`,
+  `restore_redo`, `restore_discard`; CLI `boxup restore --in-place [--yes]` und
+  `boxup restores [undo|redo|discard ID]`.
+- Mehrpfad-Restores: erst alles stagen und pruefen, bei Fehler automatisch
+  zuruecktauschen. Nach einem Absturz gleicht der naechste Journal-Zugriff ab
+  (`prepared` wird `failed`, `publishing` wird `partial` oder `failed`);
+  `partial` laesst sich rueckgaengig machen oder verwerfen.
+- Eigentuemer: Admin-Restores behalten die archivierten Metadaten exakt.
+  Session-Restores akzeptieren nur eigene Dateien (fremde UIDs werden vor dem
+  Extrahieren abgelehnt), bilden fremde Gruppen auf den Aufrufer ab und
+  entfernen setuid/setgid und File-Capabilities. UID-Abbildung eines anderen
+  Homes gibt es nur ueber Home-Remapping (Phase 5).
+- Die Abnahme ist durch Tests in `src/restore/replace/tests.rs` und
+  `tests/inplace_restore.rs` (reales Borg) abgedeckt.
+
+Offen:
+
+- Restores erscheinen nicht als Jobart `restore` in der Job-Historie bzw. in
+  `status`; die Historie steht nur im Journal (`boxup restores`).
+- "Abschliessen" eines `partial`-Restores gibt es nicht; fehlende Pfade brauchen
+  einen neuen Restore.
+- Typwechsel sind erlaubt, haben aber noch keinen eigenen Test.
+- `boxup doctor` meldet nur noch nicht abgeglichene Records (`prepared`,
+  `publishing`); bereits abgeglichene `partial`-Restores gelten als in Ordnung,
+  obwohl ihre Ziele gemischt sein koennen.
 
 ## Phase 2: Item-Katalog und Omarchy
 
@@ -234,6 +314,38 @@ Abnahme:
 - `shell.json` wird dabei nicht ersetzt; andere Plugins bleiben unberuehrt.
 - Ein Symlink-Plugin mit fehlendem Linkziel wird klar gemeldet.
 
+### Stand
+
+Erledigt (`src/items/`):
+
+- Eingebauter Katalog im Code plus Benutzerdatei `~/.config/boxup/items.toml`
+  (Pfade relativ zum Home, nur literal, keine Folgeaktionen). Entdeckung nur aus
+  dem Index, Aufloesung live; geschuetzte Pfade werden mit Hinweis
+  uebersprungen.
+- Item-Arten im Code: `path`, `omarchy_plugin`, `omarchy_theme`,
+  `omarchy_config` (`omarchy:hyprland|shell|hooks|extensions|branding|themed|backgrounds`),
+  `app` (24 Programme, darunter Terminals, Editoren, Shells, Browser, `ssh`,
+  `gnupg`) und `custom`. `dotfiles` und `browser-profile` sind als `app:`-Eintraege
+  umgesetzt, `system-packages` als `boxup packages diff` (Phase 5).
+- UI-Aktionen `items`, `item_plan`, `item_restore` in beiden Brokern; CLI
+  `boxup items list|plan|restore` und `boxup ui items`. Fehlercodes
+  `apps_running` und `not_in_snapshot`.
+- Omarchy-Plugins: Link-Ziele im Home werden mit restauriert, Ziele ausserhalb
+  nur gemeldet; Aktivierung mit frueherer Bar-Position als Vorschlag aus dem
+  archivierten `shell.json` (max. 256 KiB); Install-Skript des Git-Repositorys
+  als Vorschlag. Laufende Programme werden ueber `/proc` erkannt (nur Prozesse
+  des gebundenen Benutzers).
+- Folgeaktionen sind nur Vorschlaege mit fester argv; die CLI fragt auf einem
+  Terminal je Aktion einzeln und fuehrt sie als Benutzer ohne Shell aus.
+- Die Abnahme ist durch Tests in `src/items/tests.rs` abgedeckt.
+
+Offen:
+
+- Katalogdateien unter `/usr/share/boxup/items.d/*.toml`.
+- Item-Art `docker-volume` und Spiele-Saves im App-Katalog.
+- Punkt 5, die Ansicht "Wiederherstellen" im Plugin (Repository
+  `boxup-quickshell`); die Regeln dafuer stehen in docs/QUICKSHELL.md.
+
 ## Phase 3: Finden, Versionen, Vorschau
 
 1. `ui search{query,all_snapshots,offset,limit}` mit Paging (heute nur CLI,
@@ -252,6 +364,28 @@ Abnahme:
    Benutzer, ohne Borg, nur `lstat`.
 7. Snapshot-Diff im Plugin ueber den Broker (`borg diff`, begrenzt und
    gestreamt).
+
+### Stand
+
+Erledigt:
+
+- 1: `search` mit Paging (Limit 1-500, Anfrage max. 1 KiB, Zaehlung ab 10000
+  Treffern als Untergrenze `total_capped`), als Broker-Aktion, `boxup ui search`
+  und weiterhin `boxup search`.
+- 2: `versions` aus dem Index fuer v3, v4 und v5, mit `deleted_after`; als
+  Broker-Aktion, `boxup ui versions` und `boxup versions PATH`.
+- 4: `preview` ueber den Broker: live validiert, max. 256 KiB, Text nur bei
+  gueltigem UTF-8 ohne NUL, sonst `binary`; Session nur fuer eigene Dateien im
+  Home. Steuerzeichen entfernt der Broker nicht, das muss der Client tun.
+- 5 und 6: Metadaten-Vergleich `browse` mit `compare: true` (`same`, `changed`,
+  `missing`, `type_changed`, `unknown`, `out_of_scope`), ohne Borg, nur `lstat`
+  ohne Symlinks zu folgen; CLI `boxup ui browse --compare`.
+
+Offen:
+
+- 3: "Neueste Version vor Zeitpunkt X" als Restore-Ziel.
+- 5: Text-Diff fuer kleine Dateien.
+- 7: Snapshot-Diff ueber den Broker (heute nur CLI `boxup diff`).
 
 ## Phase 4: Verlaesslichkeit und Betrieb
 
@@ -278,6 +412,34 @@ Abnahme:
    - Dead-Man's-Switch (z. B. healthchecks.io-Ping nach Erfolg), weil ein toter
      Rechner selbst nichts melden kann.
 
+### Stand
+
+Erledigt:
+
+- 1: Inventar je Backup mit os-release, Kernel, expliziten und fremden Paketen
+  (pacman oder apt-mark), Flatpak-Apps, Omarchy-Version und -Theme des
+  Desktop-Benutzers sowie Mount-Layout inklusive Btrfs-Subvolumes. Fehler werden
+  zu `null` plus Hinweis und lassen kein Backup scheitern.
+- 2: `boxup audit sources [--json]`.
+- 3: `boxup rehearse [--sample N] [--max-bytes B] [--json]`; Ergebnis als Job
+  `rehearsal` in `status`; `boxup-rehearse@.timer` (woechentlich) wird
+  deaktiviert installiert und nie von `boxup automation enable` aktiviert.
+- 4: `boxup doctor [--json]` mit Timer, Backup-Alter und Fehlern, Check, Probe,
+  Index-Frische, unterbrochenen Restores, Recovery-Bundle, Quellen-Audit,
+  Credential-Modi und Known-Hosts-Pinning; ohne Repository-Zugriff.
+- 5 (Core): `notifications.webhook_file` (generisches JSON, Fehler bzw. mit
+  `notify_success` auch Erfolge), `notifications.healthcheck_file`
+  (Ping nach jedem Backup, `/fail` bei Fehler) neben Discord. URLs nur aus
+  root-only Dateien, an curl nur ueber eine private Konfigurationsdatei.
+
+Offen:
+
+- 1: Der Omarchy-Kanal wird nicht inventarisiert.
+- 5 (Plugin): Bar-Icon "ueberfaellig/fehlgeschlagen" und `notify-send` im
+  Repository `boxup-quickshell`.
+- `setup-profile` installiert keine Endpoint-Dateien und lehnt Profile mit
+  aktivierten Benachrichtigungen ab; die Meldung nennt nur Discord.
+
 ## Phase 5: Neuinstallation und Disaster Recovery
 
 1. `boxup recovery bundle create|verify` mit Age:
@@ -303,6 +465,31 @@ Abnahme:
    `~/Restored/Boxup/HOST/` (Repo- und AUR-Pakete getrennt). Der Benutzer fuehrt
    sie selbst aus; Boxup installiert nichts.
 
+### Stand
+
+Erledigt:
+
+- 1: `boxup recovery bundle create|verify|status` mit `age` und `tar`: Profil,
+  Passphrase, Routine- und optional Maintenance-Key, `known_hosts`, frischer
+  Repokey-Export, neuestes Inventar und Manifest mit SHA-256 je Datei sowie
+  Boxup-Version. Mindestens zwei oeffentliche Empfaenger aus Dateien; Hash in
+  `STATE/recovery-bundle.json`; `verify` funktioniert ohne Profil und loescht
+  sein Arbeitsverzeichnis. System-Profile laufen ueber `boxup-root`.
+- 3: Home-Remapping `from_home` (`home/NAME`, `var/home/NAME`, `root`) fuer
+  In-place-Restores, nur Admin; CLI `boxup restore ... --in-place --from-home
+  home/ALT`. Eintraege anderer Eigentuemer oder Gruppen werden abgelehnt,
+  setuid/setgid und File-Capabilities nicht uebernommen.
+- 4: `boxup packages diff SNAPSHOT [--json] [--write]`; `--write` legt
+  `~/Restored/Boxup/HOST/packages-SNAPSHOT.sh` (0600, nie ueberschrieben) an.
+
+Offen:
+
+- 2: Neuinstallations-Assistent im Plugin. Die CLI-Bausteine (`setup`,
+  `snapshots --live`, `index refresh`, `items`, `packages diff`, `--from-home`)
+  sind vorhanden.
+- 3: Home-Remapping fuer Kopien und Item-Restores; Items gelten immer fuer das
+  gebundene Home.
+
 ## Phase 6 (optional): Konsistenz und zweites Ziel
 
 1. Btrfs-Snapshot-Backups (zuerst als Spike):
@@ -315,6 +502,10 @@ Abnahme:
 2. Zweites Backup-Ziel fuer 3-2-1, z. B. eine lokale USB-Platte: eigenes Profil
    mit eigener Host-ID, eigenem Repository und eigenem Schluessel; keine geteilten
    Repositories.
+
+### Stand
+
+Offen: Phase 6 ist nicht begonnen.
 
 ## Bewusst nicht
 
@@ -329,8 +520,9 @@ Abnahme:
 
 - Item-Katalog: Entdeckung, Muster, die nur literale Pfade erzeugen,
   unvertrauenswuerdige Benutzerdefinitionen, geschuetzte Pfade.
-- Rollback und Undo: Datei/Ordner, Typwechsel verboten, Symlink-Eltern,
-  Fehler mitten im Mehrpfad-Item, Journal-Recovery nach simuliertem Abbruch.
+- Rollback und Undo: Datei/Ordner, Typwechsel mit erhaltener Vorversion,
+  Symlink-Eltern, Fehler mitten im Mehrpfad-Item, Journal-Recovery nach
+  simuliertem Abbruch.
 - Omarchy: Parsen des archivierten `shell.json` mit Groessenlimit und kaputtem
   JSON, Symlink-Plugin, fehlendes Linkziel, keine Ersetzung von `shell.json`.
 - Broker-E2E mit Fake-Borg fuer alle neuen Aktionen und Fehlercodes.
@@ -344,13 +536,25 @@ Abnahme:
 
 1. Item-Katalog im Boxup-Core statt im Plugin. Empfehlung: Core, damit CLI,
    Broker und SSH-Hosts dieselbe Validierung nutzen.
+   Stand: entschieden und umgesetzt, Katalog im Core (`src/items/`).
 2. Polkit fuer Restores: heute `auth_admin` bei jeder Aktion. Empfehlung:
    `auth_admin_keep` fuer Kopie und Vorschau, `auth_admin` fuer Ersetzen und Undo.
+   Stand: anders entschieden. Restores sollen nie nach einem Passwort fragen;
+   der Session-Broker `boxup-session` (`allow_active=yes`) erlaubt Kopie,
+   Ersetzen, Vorschau, Items und Undo ohne Passwort, aber nur im eigenen Home und
+   fuer eigene Dateien. Alles andere bleibt `auth_admin`.
 3. Rollback-Aufbewahrung. Empfehlung: kein automatisches Loeschen; Groesse
    anzeigen und "Verwerfen" anbieten. Rollback-Ordner nicht vom Backup
    ausschliessen, weil sie Aenderungen seit dem letzten Backup enthalten koennen.
+   Stand: kein automatisches Loeschen, Groesse und Verwerfen sind umgesetzt.
+   Rollback-Ordner im Home werden mitgesichert, wenn das Home Quelle ist.
+   Root-only Rollback-Ordner im Restore-Staging (`/var/lib/boxup-restore`,
+   `.boxup-restore`) sind dagegen vom Backup ausgeschlossen; offen, ob das so
+   bleiben soll.
 4. Folgeaktionen automatisch oder nur vorgeschlagen. Empfehlung: Vorschlag mit
    Bestaetigung im Plugin.
+   Stand: umgesetzt als Vorschlag; Boxup fuehrt nichts aus, die CLI fragt je
+   Aktion, fuer das Plugin gilt die Sicherheitsregel in docs/QUICKSHELL.md.
 
 ## Empfohlene Reihenfolge
 

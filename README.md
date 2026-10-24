@@ -3,8 +3,12 @@
 Boxup is a safe Linux frontend for Borg 1.4 backups. It provides:
 
 - encrypted, compressed Borg backups;
-- a searchable local file index with stable JSON commands;
-- staged restores that do not overwrite existing files by default;
+- a searchable local file index with version history and stable JSON commands;
+- live-validated restores as a safe copy or in place, with undo history;
+- restore items for Omarchy plugins, themes, app settings and your own groups;
+- passwordless restores of your own files inside your home;
+- restore rehearsals, health checks, encrypted recovery bundles and
+  notifications;
 - systemd timers for desktops and servers;
 - optional Docker, PostgreSQL, and systemd-service quiescing;
 - native packages for Arch Linux and Debian/Ubuntu.
@@ -32,10 +36,11 @@ guided `boxup setup` wizard remains available for reconnecting an existing
 repository from its exact recovered profile. It asks only for profile and
 credential file paths, never secret contents, and never initializes a repository.
 
-Desktop integrations use `boxup ui status|snapshots|browse`, a versioned,
-cache-only JSON interface. The optional `xclipsen.boxup` Omarchy plugin is only a
-Quickshell wrapper around this interface. It never reads Borg credentials or
-implements backup and restore logic in QML.
+Desktop integrations use `boxup ui status|snapshots|browse|search|versions|items`,
+a versioned, cache-only JSON interface, plus the fixed restore brokers described
+in [UI Protocol](docs/PROTOCOL.md). The optional `xclipsen.boxup` Omarchy plugin
+is only a Quickshell wrapper around these interfaces. It never reads Borg
+credentials or implements backup and restore logic in QML.
 
 ## Install
 
@@ -237,7 +242,58 @@ check, and representative restore have all succeeded.
 
 ## Restore Files
 
-Always restore into a new or empty directory first:
+Find what you need in the local cache, then restore it. Every restore validates
+the selection against the live repository; the cache only helps you search.
+
+```sh
+boxup search bashrc --all-snapshots
+boxup versions /home/YOUR_USER/.bashrc
+boxup ui browse desktop-ARCHIVE home/YOUR_USER/.config --compare
+```
+
+**Copy** (the default) publishes a new directory below
+`~/Restored/Boxup/HOST/` and changes nothing else. Inspect it, then copy what you
+need:
+
+```sh
+boxup restore desktop-ARCHIVE /home/YOUR_USER/Documents/project
+```
+
+**In place** replaces the original paths after showing a live plan and asking you
+to type `replace` (or `--yes`). The previous version of every replaced path is
+moved, not copied, to `~/Restored/Boxup/HOST/before-ID/` for paths in your home
+(administrator restores elsewhere keep it in root-only restore staging) and is
+never deleted automatically. Folders, files and links can be replaced, also by
+another type.
+
+```sh
+boxup restore desktop-ARCHIVE /home/YOUR_USER/.config/hypr --in-place
+boxup restores                     # history with IDs and kept sizes
+boxup restores undo ID             # put the previous versions back
+boxup restores redo ID             # apply the restore again
+boxup restores discard ID          # delete the kept versions
+```
+
+**Items** restore named groups in place: Omarchy plugins (with their former bar
+position as a suggestion), themes, the Hyprland and shell configuration, settings
+of common apps, and your own groups from `~/.config/boxup/items.toml`. Suggested
+follow-up actions such as `omarchy plugin enable` or `hyprctl reload` are never
+run by Boxup; on a terminal the CLI asks for each one separately.
+
+```sh
+boxup items list
+boxup items plan desktop-ARCHIVE omarchy-plugin:PLUGIN_ID
+boxup items restore desktop-ARCHIVE omarchy-plugin:PLUGIN_ID
+```
+
+**Who needs a password**: restores of your own files inside your own home use the
+passwordless session broker and never ask for a password. Restores of system
+paths, of files that belong to other users, `--from-home` remapping and disabling
+automation still require administrator authentication; Boxup asks for it only
+when a request needs it. A user-owned profile restores in-process as you.
+
+`--to DESTINATION` publishes a metadata-faithful copy into a new or empty
+directory; for an installed system profile run it as root:
 
 ```sh
 pkexec /usr/bin/boxup --config /etc/boxup/desktop.toml restore \
@@ -245,26 +301,92 @@ pkexec /usr/bin/boxup --config /etc/boxup/desktop.toml restore \
   --to /var/lib/boxup-recovery/project
 ```
 
-Inspect the restored files before copying selected data into the live system.
-Avoid restoring an entire old `.config` over a fresh desktop installation.
+Avoid restoring an entire old `.config` over a fresh desktop installation. Root
+overwrite exists only for disaster recovery and is intentionally difficult. See
+[Restore And Recovery](docs/RESTORE.md) for kept versions, crash recovery, items,
+custom item files, home remapping, mounts, Docker data and emergency restores.
 
-The optional Quickshell integration browses only the untrusted local cache, then
-performs live validation before every restore. Its default user-copy flow
-publishes a unique result below `~/Restored/Boxup/HOST` and normalizes ownership
-and permissions for the configured restore user, including access to the parent
-restore directories. Advanced replacement is
-limited to one existing regular file, retains the previous file below
-`~/Restored/Boxup/HOST/before-replace-*`, and requires typing `replace`.
+## Health Checks And Rehearsals
 
-Original-path restore is available only with a system profile under
-`/etc/boxup` and the fixed privileged helper. Staging and every selected target
-must resolve to one filesystem; Boxup creates protected fallback staging on that
-filesystem when needed. Prefer one logical path per operation and use a normal
-restore when you need to inspect data before replacement.
+```sh
+boxup doctor [--json]          # read-only checks; exits non-zero on errors
+boxup audit sources [--json]   # sources, excludes and one_file_system vs. mounts
+boxup rehearse [--json]        # restore a sample and compare it with live files
+```
 
-Root overwrite exists only for disaster recovery and is intentionally difficult.
-See [Restore And Recovery](docs/RESTORE.md) for mounts, Docker data, metadata,
-rehearsals, and emergency restore behavior.
+`boxup doctor` never contacts the repository. It checks timers, backup age and
+failures, repository checks, restore rehearsals, index freshness, interrupted
+restores, the recovery bundle record, the source audit and credential metadata.
+Through a discovered browse descriptor it runs unprivileged and skips the checks
+that need the root-only profile; `boxup --config /etc/boxup/HOST.toml doctor`
+runs the full report through the fixed helper. `boxup audit sources` reports
+absent or symlinked sources, mounts skipped by `one_file_system` and persistent
+mounts no source reaches.
+
+`boxup rehearse` restores a deterministic sample (default 20 files, at most
+256 MiB) of the newest live archive into a private workspace, compares the files
+that did not change since the backup byte by byte with the live files and removes
+the workspace. Nothing live is written. Every backup also archives a system
+inventory: packages, Flatpaks, Omarchy version and theme, and the mount layout.
+
+## Notifications
+
+Notifications are off by default. Each channel reads its HTTPS endpoint from a
+separate file that is not accessible by group or others; the URL is passed to
+curl only through a private config file, never in argv or logs.
+
+```toml
+[notifications]
+enabled = true
+webhook_file = "/etc/boxup/HOST.webhook"          # generic JSON events, e.g. ntfy or Gotify
+healthcheck_file = "/etc/boxup/HOST.healthcheck"  # dead-man's-switch ping
+discord_webhook_file = "/etc/boxup/HOST.discord-webhook"
+notify_success = false                            # also send successes to webhook_file
+```
+
+- `enabled` is the master switch; at least one file is required.
+- `webhook_file` receives failed backup, index, maintenance, check and rehearsal
+  jobs as JSON (`host`, `event`, `status`, `message`, `timestamp`, `archive`),
+  and successful ones too with `notify_success = true`.
+- `healthcheck_file` is pinged after every backup: the URL on success, `URL/fail`
+  on failure. It may not contain a query or fragment. A missing ping tells the
+  monitoring service that the machine stopped backing up.
+- `discord_webhook_file` receives a short message for every job.
+- System profiles must use exactly these `/etc/boxup/HOST.*` paths. Failed
+  deliveries are logged without the URL and never change a job result.
+
+`setup-profile` does not install endpoint files and refuses a profile with
+notifications enabled. Provision the profile first, then, as root, create the
+endpoint file with mode 0600, enable `notifications` in the installed profile and
+validate it with `boxup --config /etc/boxup/HOST.toml config validate
+--system-profile /etc/boxup/HOST.toml`. Desktop pop-ups belong to the optional
+desktop integration.
+
+## Recovery Bundle And New Systems
+
+```sh
+boxup recovery bundle create --recipients-file LOCAL_RECIPIENTS \
+  --recipients-file OFFLINE_RECIPIENTS --out /PATH/HOST-recovery.age
+boxup recovery bundle verify /PATH/HOST-recovery.age --identity IDENTITY_FILE
+boxup recovery bundle status
+```
+
+A bundle contains the profile, passphrase, SSH keys, pinned `known_hosts`, a fresh
+repokey export and the latest inventory, encrypted with `age` for at least two
+public recipients read from files. Boxup records its SHA-256 locally; `verify`
+works on a fresh system without a profile, checks every hash and wipes its work
+directory. Store copies away from the machine and the repository and verify each
+recipient.
+
+On a reinstalled machine, reconnect the existing repository as described in the
+runbook in [AGENTS.md](AGENTS.md) and [Restore And Recovery](docs/RESTORE.md),
+then restore items one at a time. `boxup packages diff ARCHIVE --write` writes a
+reviewable package script to `~/Restored/Boxup/HOST/`; Boxup installs nothing.
+When your user name changed, an administrator restore maps the old home:
+
+```sh
+boxup restore desktop-ARCHIVE home/OLD_USER/.config/hypr --in-place --from-home home/OLD_USER
+```
 
 ## Enable Scheduling
 
@@ -277,9 +399,9 @@ boxup automation status
 ```
 
 Use `boxup automation disable` to stop unattended repository writes and
-background index reads.
-Desktop notifications belong to an optional desktop integration rather than the
-Boxup core package. Desktop profiles use a due-based timer, suitable for machines that are not always online;
+background index reads. Both CLI commands authenticate through Polkit; the
+desktop panel may enable automation without a password but never disable it.
+Desktop profiles use a due-based timer, suitable for machines that are not always online;
 with the friendly default, one backup becomes due every 24 hours and is started
 after the computer is next available. Server profiles use a calendar timer.
 
@@ -298,6 +420,9 @@ sudo systemctl enable --now boxup-check@HOST.timer
 
 # Optional independent background index refresh
 sudo systemctl enable --now boxup-index@HOST.timer
+
+# Optional weekly restore rehearsal
+sudo systemctl enable --now boxup-rehearse@HOST.timer
 ```
 
 Enable only the backup timer matching the profile schedule. Maintenance requires
@@ -309,7 +434,9 @@ mechanism. Automatic index jobs use local completion state and the last backup
 archive ID to skip unchanged work without starting Borg or contacting the repository.
 Explicit `boxup index refresh` and panel refresh requests always perform live refreshes. Packages install all timers disabled. `boxup automation enable` selects
 exactly the backup timer matching the profile and enables the index timer; it
-never enables maintenance or repository checks.
+never enables maintenance, repository checks or restore rehearsals. The rehearsal
+timer runs weekly on Wednesday at 07:00 UTC with up to one hour of random delay
+and catches up after downtime.
 
 Backup and index service jobs wait for an active Boxup operation to finish.
 A queued index refresh is no longer discarded when a backup is running, and
@@ -324,17 +451,27 @@ boxup setup
 boxup automation enable|disable|status
 boxup backup
 boxup status [--json]
-boxup ui status|snapshots|browse
+boxup ui status|snapshots|browse|search|versions|items
 boxup snapshots [--json] [--live]
 boxup ls SNAPSHOT [PATH] [--json] [--live]
-boxup search QUERY [--all-snapshots]
+boxup search QUERY [--all-snapshots] [--json]
+boxup versions PATH [--json]
+boxup restore SNAPSHOT PATH...
+boxup restore SNAPSHOT PATH... --in-place [--yes] [--from-home ARCHIVED_HOME]
 boxup restore SNAPSHOT PATH... --to DESTINATION
+boxup restores [--json] [undo|redo|discard ID]
+boxup items list [SNAPSHOT] | plan SNAPSHOT ITEM | restore SNAPSHOT ITEM [--yes]
 boxup mount SNAPSHOT TARGET
 boxup umount TARGET
 boxup diff SNAPSHOT_A SNAPSHOT_B [PATH]
 boxup check [--verify-data]
 boxup prune [--dry-run]
-boxup index refresh
+boxup rehearse [--sample N] [--max-bytes BYTES] [--json]
+boxup doctor [--json]
+boxup audit sources|docker [--json]
+boxup recovery bundle create|verify|status
+boxup packages diff SNAPSHOT [--json] [--write]
+boxup index refresh|compact
 ```
 
 `boxup status` reports the last fully successful Boxup workflow, its archive,
@@ -388,10 +525,12 @@ kind's last success. No Borg archives or credentials are removed by this houseke
 
 The UI protocol reports normalized health states, bounded direct-child listings,
 pagination metadata, job progress and automation state without contacting the
-repository. `boxup-remote` exposes the same protocol through an SSH forced
-command. It redacts the repository URI, accepts bounded JSON on stdin, starts
-durable backups through the fixed systemd unit and keeps every live restore
-behind Boxup's normal validation and protected-path rules.
+repository. The passwordless `boxup-session` broker serves the desktop user
+inside their own home; `boxup-remote` serves administrators through Polkit and
+remote hosts through an SSH forced command. Both redact the repository URI,
+accept bounded JSON on stdin, start durable backups through the fixed systemd
+unit and keep every live restore behind Boxup's normal validation and
+protected-path rules.
 
 Status reads use one SQLite read transaction. A temporarily locked index returns
 a structured `cache_busy` response; the panel retains its last known status and
@@ -426,7 +565,12 @@ pkexec /usr/bin/boxup --config /etc/boxup/HOST.toml audit docker --json
 - Secrets stay in root-only files and are not passed in command arguments.
 - Borg, SSH, rsync, Docker, curl, and systemctl run without a shell.
 - Restore paths are validated against live repository data and protected paths.
-- Normal restore refuses non-empty destinations and symlink traversal.
+- Copy restores refuse non-empty destinations and symlink traversal.
+- In-place restores keep every previous version for undo and never delete it
+  automatically.
+- Passwordless restores are confined to the caller's own home and own files and
+  never grant setuid/setgid bits or file capabilities.
+- Suggested follow-up actions are never run by Boxup or its privileged helpers.
 - Repository initialization refuses existing or ambiguous targets.
 - Routine backup keys can be append-only; maintenance keys are separate.
 - Packages install immutable files only and never enable services automatically.
