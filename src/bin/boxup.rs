@@ -143,6 +143,62 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Encrypted recovery bundles for reinstalling or replacing this machine.
+    Recovery {
+        #[command(subcommand)]
+        command: RecoveryCommand,
+    },
+    /// Compare archived package lists with this system; never installs anything.
+    Packages {
+        #[command(subcommand)]
+        command: PackagesCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecoveryCommand {
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum BundleCommand {
+    /// Encrypt the profile, credentials, known_hosts, a fresh repokey export
+    /// and the latest inventory for at least two public recipients.
+    Create {
+        #[arg(long = "recipients-file", value_name = "FILE", required = true)]
+        recipients_files: Vec<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+    },
+    /// Decrypt a bundle into a private work directory, check it and wipe it.
+    Verify {
+        bundle: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        identity: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the most recent bundle recorded for this profile.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackagesCommand {
+    /// List packages and Flatpaks of a snapshot that are missing here.
+    Diff {
+        snapshot: String,
+        #[arg(long)]
+        json: bool,
+        /// Write ~/Restored/Boxup/HOST/packages-SNAPSHOT.sh for review.
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -344,6 +400,23 @@ async fn run(mut cli: Cli) -> Result<()> {
     if matches!(command, Commands::Setup) {
         return boxup::setup::run_wizard().await;
     }
+    if matches!(
+        command,
+        Commands::Recovery { .. } | Commands::Packages { .. }
+    ) {
+        let profile = ProfileContext::resolve(
+            &cli.config,
+            cli.browse_config.as_deref(),
+            default_config_selected,
+        );
+        return match command {
+            Commands::Recovery {
+                command: RecoveryCommand::Bundle { command },
+            } => run_recovery_bundle(command, profile).await,
+            Commands::Packages { command } => run_packages(command, profile?).await,
+            _ => unreachable!("only recovery and package commands are dispatched here"),
+        };
+    }
     if cli.browse_config.is_none()
         && default_config_selected
         && !cli.config.exists()
@@ -443,6 +516,8 @@ async fn run(mut cli: Cli) -> Result<()> {
         | Commands::Config { .. }
         | Commands::Automation { .. }
         | Commands::Restores(_)
+        | Commands::Recovery { .. }
+        | Commands::Packages { .. }
         | Commands::Setup => false,
         Commands::Index {
             command: IndexCommand::Compact,
@@ -475,6 +550,9 @@ async fn run(mut cli: Cli) -> Result<()> {
 
     match command {
         Commands::Setup => unreachable!("setup is handled before loading a profile"),
+        Commands::Recovery { .. } | Commands::Packages { .. } => {
+            unreachable!("recovery and package commands are handled before profile loading")
+        }
         Commands::Automation { command } => {
             run_automation(&config.host.id, command).await?;
         }
@@ -941,6 +1019,9 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
         }
         Commands::Automation { .. } => unreachable!("automation is handled before index access"),
         Commands::Setup => unreachable!("setup is handled before browse profile discovery"),
+        Commands::Recovery { .. } | Commands::Packages { .. } => {
+            unreachable!("recovery and package commands are handled before profile loading")
+        }
         _ => bail!(
             "--browse-config supports only backup, automation, status, ui, snapshots, ls, search, versions, index refresh and compact, rehearse, doctor, audit sources, restore without --to, and restores"
         ),
@@ -1958,6 +2039,265 @@ async fn invoke_root_operation(config: &Path, operation: RootOperation) -> Resul
     Ok(())
 }
 
+/// Profile selected for recovery and package commands.
+enum ProfileContext {
+    /// Root-owned `/etc/boxup/HOST.toml`, used through fixed root operations.
+    System {
+        profile: PathBuf,
+        host: String,
+        state_dir: PathBuf,
+    },
+    /// A profile readable by the caller, used in-process.
+    User(Box<Config>),
+}
+
+impl ProfileContext {
+    fn resolve(
+        config: &Path,
+        browse_config: Option<&Path>,
+        default_selected: bool,
+    ) -> Result<Self> {
+        if let Some(path) = browse_config {
+            let mut path = path.to_path_buf();
+            expand_config_path(&mut path)?;
+            return Ok(Self::from_browse(BrowseConfig::load(&path)?));
+        }
+        if is_system_profile_path(config) {
+            let host = config
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .context("system profile name is not UTF-8")?;
+            boxup::config::validate_id("host", host)?;
+            return Ok(Self::System {
+                profile: config.to_path_buf(),
+                host: host.to_owned(),
+                state_dir: Path::new("/var/lib/boxup").join(host),
+            });
+        }
+        if default_selected && !config.exists() {
+            let browse = discover_browse_config()?
+                .context("no Boxup profile was found; select one with --config")?;
+            return Ok(Self::from_browse(BrowseConfig::load(&browse)?));
+        }
+        Ok(Self::User(Box::new(Config::load(config)?)))
+    }
+
+    fn from_browse(browse: BrowseConfig) -> Self {
+        Self::System {
+            profile: browse.system_profile,
+            host: browse.host,
+            state_dir: browse.state_dir,
+        }
+    }
+
+    fn host(&self) -> &str {
+        match self {
+            Self::System { host, .. } => host,
+            Self::User(config) => &config.host.id,
+        }
+    }
+
+    fn state_dir(&self) -> &Path {
+        match self {
+            Self::System { state_dir, .. } => state_dir,
+            Self::User(config) => &config.backup.state_dir,
+        }
+    }
+}
+
+async fn run_recovery_bundle(
+    command: BundleCommand,
+    profile: Result<ProfileContext>,
+) -> Result<()> {
+    match command {
+        BundleCommand::Create {
+            recipients_files,
+            out,
+        } => {
+            let recipients_files = recipients_files
+                .iter()
+                .map(std::path::absolute)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let out = std::path::absolute(&out)?;
+            match profile? {
+                ProfileContext::System { profile, .. } => {
+                    let mut args: Vec<std::ffi::OsString> = vec!["recovery-bundle".into()];
+                    for file in recipients_files {
+                        args.push("--recipients-file".into());
+                        args.push(file.into());
+                    }
+                    args.push("--out".into());
+                    args.push(out.into());
+                    invoke_root_helper(&profile, &args, false).await?;
+                }
+                ProfileContext::User(config) => {
+                    let backend = BorgBackend::new(&config);
+                    backend.preflight().await?;
+                    let summary = boxup::recovery::create_bundle(
+                        &backend,
+                        &config,
+                        &boxup::recovery::BundleRequest {
+                            recipients_files,
+                            out,
+                            owner: nix::unistd::Uid::effective().as_raw(),
+                        },
+                    )
+                    .await?;
+                    print!("{}", summary.render_text());
+                }
+            }
+        }
+        BundleCommand::Verify {
+            bundle,
+            identity,
+            json,
+        } => {
+            // Verification also works on a fresh system without any profile.
+            let marker_state_dir = match profile {
+                Ok(profile) => Some(profile.state_dir().to_path_buf()),
+                Err(error) => {
+                    tracing::debug!("no profile for comparison: {error:#}");
+                    None
+                }
+            };
+            let report = boxup::recovery::verify_bundle(&boxup::recovery::VerifyRequest {
+                bundle: std::path::absolute(&bundle)?,
+                identity: std::path::absolute(&identity)?,
+                work_base: boxup::recovery::default_verify_base()?,
+                marker_state_dir,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render_text());
+            }
+            ensure!(report.ok, "the recovery bundle did not pass verification");
+        }
+        BundleCommand::Status { json } => {
+            let status = boxup::recovery::bundle_status(profile?.state_dir())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                print!("{}", status.render_text());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_packages(command: PackagesCommand, profile: ProfileContext) -> Result<()> {
+    let PackagesCommand::Diff {
+        snapshot,
+        json,
+        write,
+    } = command;
+    boxup::config::validate_id("snapshot", &snapshot)?;
+    let archived = match &profile {
+        ProfileContext::System { profile, .. } => {
+            let output = invoke_root_helper(
+                profile,
+                &["packages-inventory".into(), snapshot.clone().into()],
+                true,
+            )
+            .await?;
+            let archived: boxup::packages::ArchivedPackages = serde_json::from_slice(&output)
+                .context("the privileged helper returned invalid package data")?;
+            ensure!(
+                archived.archive == snapshot,
+                "the privileged helper returned package data of another archive"
+            );
+            archived
+        }
+        ProfileContext::User(config) => {
+            let backend = BorgBackend::new(config);
+            boxup::packages::load_archived(&backend, config, &snapshot).await?
+        }
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let current = boxup::packages::query_current(home.as_deref()).await?;
+    let diff = boxup::packages::diff_packages(profile.host(), &archived, &current);
+    let script = if write {
+        ensure!(
+            diff.packages_recorded || diff.flatpaks.is_some(),
+            "this archive records no package or Flatpak lists; no script was written"
+        );
+        let home = home.context("HOME is unavailable for the package script")?;
+        let home = boxup::restore::replace::HomeBinding::from_directory(&fs::canonicalize(home)?)?;
+        let content = boxup::packages::render_script(&diff, utc_now())?;
+        Some(boxup::packages::write_script(
+            &home,
+            profile.host(),
+            &snapshot,
+            &content,
+        )?)
+    } else {
+        None
+    };
+    if json {
+        let mut value = serde_json::to_value(&diff)?;
+        value["script"] = serde_json::to_value(&script)?;
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        print!("{}", boxup::packages::render_text(&diff));
+        if let Some(path) = script {
+            println!(
+                "Script: {}\nBoxup installs nothing. Review it, then run the commands you want yourself.",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Run one fixed `boxup-root` operation for a system profile. Standard
+/// output is captured (bounded) when `capture` is set, otherwise shown.
+async fn invoke_root_helper(
+    config: &Path,
+    args: &[std::ffi::OsString],
+    capture: bool,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
+    let mut command = if nix::unistd::Uid::effective().is_root() {
+        Command::new("/usr/lib/boxup/boxup-root")
+    } else {
+        let mut command = Command::new("/usr/bin/pkexec");
+        command.arg("/usr/lib/boxup/boxup-root");
+        command
+    };
+    command
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::inherit()
+        })
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .context("failed to execute fixed privileged helper")?;
+    let mut output = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(MAX_OUTPUT + 1).read_to_end(&mut output).await?;
+        ensure!(
+            output.len() as u64 <= MAX_OUTPUT,
+            "privileged helper output is too large"
+        );
+    }
+    let status = child
+        .wait()
+        .await
+        .context("failed to wait for fixed privileged helper")?;
+    ensure!(status.success(), "privileged operation failed");
+    Ok(output)
+}
+
 async fn invoke_root_restore(config: &Path, args: &RestoreArgs) -> Result<()> {
     ensure!(
         config.starts_with("/etc/boxup"),
@@ -2929,6 +3269,96 @@ mod tests {
         };
         assert_eq!((path.as_str(), json), ("home/user/file", true));
         assert!(Cli::try_parse_from(["boxup", "versions"]).is_err());
+    }
+
+    #[test]
+    fn recovery_and_package_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "boxup",
+            "recovery",
+            "bundle",
+            "create",
+            "--recipients-file",
+            "local.txt",
+            "--recipients-file",
+            "offline.txt",
+            "--out",
+            "desktop.age",
+        ])
+        .unwrap();
+        let Commands::Recovery {
+            command:
+                RecoveryCommand::Bundle {
+                    command:
+                        BundleCommand::Create {
+                            recipients_files,
+                            out,
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("recovery bundle create was not parsed");
+        };
+        assert_eq!(recipients_files.len(), 2);
+        assert_eq!(out, Path::new("desktop.age"));
+        assert!(
+            Cli::try_parse_from(["boxup", "recovery", "bundle", "create", "--out", "x.age"])
+                .is_err()
+        );
+
+        let cli = Cli::try_parse_from([
+            "boxup",
+            "recovery",
+            "bundle",
+            "verify",
+            "desktop.age",
+            "--identity",
+            "/media/key.txt",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Recovery {
+                command: RecoveryCommand::Bundle {
+                    command: BundleCommand::Verify { json: true, .. }
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["boxup", "recovery", "bundle", "verify", "desktop.age"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["boxup", "recovery", "bundle", "status"]).is_ok());
+
+        let cli = Cli::try_parse_from(["boxup", "packages", "diff", "desktop-archive", "--write"])
+            .unwrap();
+        assert!(!supports_auto_browse(&cli.command));
+        assert!(delegated_operation(&cli.command).is_none());
+        let Commands::Packages {
+            command:
+                PackagesCommand::Diff {
+                    snapshot,
+                    json,
+                    write,
+                },
+        } = cli.command
+        else {
+            panic!("packages diff was not parsed");
+        };
+        assert_eq!(snapshot, "desktop-archive");
+        assert!(write && !json);
+    }
+
+    #[test]
+    fn recovery_profiles_resolve_system_profiles_without_reading_them() {
+        let profile =
+            ProfileContext::resolve(Path::new("/etc/boxup/desktop.toml"), None, false).unwrap();
+        assert_eq!(profile.host(), "desktop");
+        assert_eq!(profile.state_dir(), Path::new("/var/lib/boxup/desktop"));
+        assert!(matches!(profile, ProfileContext::System { .. }));
+        assert!(
+            ProfileContext::resolve(Path::new("/etc/boxup/bad.name.toml"), None, false).is_err()
+        );
     }
 
     #[test]

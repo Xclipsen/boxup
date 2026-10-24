@@ -38,6 +38,7 @@ fn request(fixture: &Fixture, paths: &[&Path], scope: RestoreScope) -> InPlaceRe
         record_seed: None,
         item: Some("path:test".into()),
         label: None,
+        remap: None,
     }
 }
 
@@ -493,4 +494,285 @@ fn borg_modes_are_parsed_with_special_bits() {
     assert_eq!(parse_mode("drwxrwxrwt"), Some(0o1777));
     assert_eq!(parse_mode("-rw-r-S---"), Some(0o2640));
     assert_eq!(parse_mode("bogus"), None);
+}
+
+fn old_owner() -> u32 {
+    nix::unistd::Uid::effective().as_raw().wrapping_add(4242)
+}
+
+/// Archive of another installation whose home `home/olduser` belongs to a
+/// different uid. Every directory is added explicitly with that owner.
+fn foreign_home_archive(directories: &[&str], files: &[(&str, &[u8])]) -> FakeArchive {
+    let mut archive = FakeArchive::new();
+    let owner = old_owner();
+    archive.add_owned(Path::new("/home/olduser"), FakeEntry::Directory, owner);
+    for directory in directories {
+        archive.add_owned(
+            &Path::new("/home/olduser").join(directory),
+            FakeEntry::Directory,
+            owner,
+        );
+    }
+    for (file, content) in files {
+        archive.add_owned(
+            &Path::new("/home/olduser").join(file),
+            FakeEntry::File(content.to_vec()),
+            owner,
+        );
+    }
+    archive
+}
+
+fn remap_request(fixture: &Fixture, paths: &[&str]) -> InPlaceRequest {
+    InPlaceRequest {
+        snapshot: "test-archive".into(),
+        paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+        scope: RestoreScope::Admin,
+        home: None,
+        requested_by: 0,
+        record_seed: None,
+        item: None,
+        label: None,
+        remap: Some(HomeRemap {
+            from: "home/olduser".into(),
+            to: fixture.home.clone(),
+        }),
+    }
+}
+
+#[test]
+fn home_remap_maps_only_paths_below_the_archived_home() {
+    let fixture = fixture();
+    let remap = HomeRemap {
+        from: "home/olduser".into(),
+        to: fixture.home.clone(),
+    };
+    remap.validate().unwrap();
+    assert_eq!(
+        remap.target_of("home/olduser/.config/hypr").unwrap(),
+        fixture.home.path.join(".config/hypr")
+    );
+    assert_eq!(
+        remap
+            .archive_of(&fixture.home.path.join(".config/hypr"))
+            .unwrap(),
+        "home/olduser/.config/hypr"
+    );
+    for outside in [
+        "home/olduser",
+        "home/olduser2/x",
+        "home/other/x",
+        "etc/passwd",
+    ] {
+        assert!(remap.target_of(outside).is_err(), "{outside}");
+    }
+    assert!(remap.archive_of(&fixture.home.path).is_err());
+    assert!(remap.archive_of(&fixture.root.join("outside")).is_err());
+    for from in ["root", "home/a", "var/home/a"] {
+        let candidate = HomeRemap {
+            from: from.into(),
+            to: fixture.home.clone(),
+        };
+        assert!(candidate.validate().is_ok(), "{from}");
+    }
+    for from in [
+        "etc",
+        "home",
+        "home/a/b",
+        "usr/home/a",
+        "home/../etc",
+        "/home/a",
+        "",
+    ] {
+        let candidate = HomeRemap {
+            from: from.into(),
+            to: fixture.home.clone(),
+        };
+        assert!(candidate.validate().is_err(), "{from}");
+    }
+}
+
+#[tokio::test]
+async fn home_remap_replaces_into_the_new_home_and_undo_restores_it() {
+    let fixture = fixture();
+    let hypr = fixture.home.path.join(".config/hypr");
+    fs::create_dir_all(&hypr).unwrap();
+    fs::write(hypr.join("hyprland.conf"), "current").unwrap();
+    let archive = foreign_home_archive(
+        &[".config", ".config/hypr"],
+        &[(".config/hypr/hyprland.conf", b"archived")],
+    );
+    let request = remap_request(&fixture, &["home/olduser/.config/hypr"]);
+
+    let plan = plan_in_place(&archive, &fixture.config, &request)
+        .await
+        .unwrap();
+    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries[0].archive_path, "home/olduser/.config/hypr");
+    assert_eq!(plan.entries[0].target, hypr);
+    assert_eq!(plan.entries[0].action, PlannedAction::Replace);
+
+    let record = restore_in_place(&archive, &fixture.config, &request, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(record.state, RecordState::Applied);
+    assert_eq!(read(&hypr.join("hyprland.conf")), "archived");
+    let metadata = fs::symlink_metadata(hypr.join("hyprland.conf")).unwrap();
+    assert_eq!(metadata.uid(), fixture.home.uid);
+    assert_eq!(metadata.gid(), fixture.home.gid);
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+    let entry = &record.entries[0];
+    assert_eq!(entry.archive_path, "home/olduser/.config/hypr");
+    assert_eq!(entry.target, hypr);
+    assert!(entry.kept.starts_with(fixture.home.restored_root("test")));
+    assert!(entry.kept.ends_with(path_of(&hypr)));
+    assert_eq!(read(&entry.kept.join("hyprland.conf")), "current");
+
+    swap_restore(
+        &fixture.config,
+        &record.id,
+        RecordState::Undone,
+        RestoreScope::Admin,
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(read(&hypr.join("hyprland.conf")), "current");
+}
+
+#[tokio::test]
+async fn home_remap_publishes_missing_parents_with_the_new_owner() {
+    let fixture = fixture();
+    let archive = foreign_home_archive(
+        &[
+            ".config",
+            ".config/omarchy",
+            ".config/omarchy/plugins",
+            ".config/omarchy/plugins/la.clock",
+        ],
+        &[
+            (".config/omarchy/plugins/la.clock/manifest.json", b"{}"),
+            (".config/omarchy/plugins/other", b"unselected"),
+        ],
+    );
+    let request = remap_request(&fixture, &["home/olduser/.config/omarchy/plugins/la.clock"]);
+
+    let record = restore_in_place(&archive, &fixture.config, &request, |_| {})
+        .await
+        .unwrap();
+
+    let config_dir = fixture.home.path.join(".config");
+    assert_eq!(record.entries.len(), 1);
+    assert_eq!(record.entries[0].archive_path, "home/olduser/.config");
+    assert_eq!(record.entries[0].target, config_dir);
+    assert_eq!(record.entries[0].previous, EntryKind::Absent);
+    let plugin = config_dir.join("omarchy/plugins/la.clock");
+    assert_eq!(read(&plugin.join("manifest.json")), "{}");
+    assert!(!config_dir.join("omarchy/plugins/other").exists());
+    for directory in [
+        config_dir.clone(),
+        config_dir.join("omarchy"),
+        config_dir.join("omarchy/plugins"),
+    ] {
+        let metadata = fs::symlink_metadata(&directory).unwrap();
+        assert_eq!(metadata.uid(), fixture.home.uid);
+        assert_eq!(metadata.gid(), fixture.home.gid);
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+    }
+
+    swap_restore(
+        &fixture.config,
+        &record.id,
+        RecordState::Undone,
+        RestoreScope::Admin,
+        0,
+        None,
+    )
+    .unwrap();
+    assert!(!config_dir.exists());
+}
+
+#[tokio::test]
+async fn home_remap_refuses_foreign_owners_other_paths_and_session_scope() {
+    let fixture = fixture();
+    let mut archive = foreign_home_archive(&[".config", ".ssh"], &[(".config/app.conf", b"app")]);
+    archive.add_owned(
+        Path::new("/home/olduser/.ssh/authorized_keys"),
+        FakeEntry::File(b"keys".to_vec()),
+        old_owner().wrapping_add(1),
+    );
+    archive.add(
+        Path::new("/home/other/file"),
+        FakeEntry::File(b"x".to_vec()),
+    );
+    archive.add(Path::new("/etc/hosts"), FakeEntry::File(b"hosts".to_vec()));
+
+    let mut cases = vec![
+        // An entry of another owner below the selection.
+        remap_request(&fixture, &["home/olduser/.ssh"]),
+        // Paths outside the remapped home, including the home itself.
+        remap_request(&fixture, &["home/other/file"]),
+        remap_request(&fixture, &["etc/hosts"]),
+        remap_request(&fixture, &["home/olduser"]),
+        remap_request(&fixture, &["home/olduser/.config/app.conf", "etc/hosts"]),
+    ];
+    // Session scope never remaps.
+    let mut session = remap_request(&fixture, &["home/olduser/.config/app.conf"]);
+    session.scope = RestoreScope::Session;
+    session.home = Some(fixture.home.clone());
+    session.requested_by = fixture.home.uid;
+    cases.push(session);
+    // A system path cannot be declared a home.
+    let mut system = remap_request(&fixture, &["etc/hosts"]);
+    system.remap.as_mut().unwrap().from = "etc".into();
+    cases.push(system);
+    // The bound home must be the remap target.
+    let other_home_path = fixture.root.join("other-home");
+    fs::create_dir(&other_home_path).unwrap();
+    fs::set_permissions(&other_home_path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut mismatch = remap_request(&fixture, &["home/olduser/.config/app.conf"]);
+    mismatch.home = Some(HomeBinding::from_directory(&other_home_path).unwrap());
+    cases.push(mismatch);
+
+    for request in &cases {
+        assert!(
+            restore_in_place(&archive, &fixture.config, request, |_| {})
+                .await
+                .is_err(),
+            "{:?}",
+            request.paths
+        );
+    }
+    assert_eq!(extractions(&archive), 0);
+    assert!(!fixture.home.path.join(".ssh").exists());
+    assert!(!fixture.home.path.join(".config").exists());
+
+    // The same archive restores a selection that belongs to the old owner.
+    let record = restore_in_place(
+        &archive,
+        &fixture.config,
+        &remap_request(&fixture, &["home/olduser/.config/app.conf"]),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(read(&fixture.home.path.join(".config/app.conf")), "app");
+    assert_eq!(record.entries[0].target, fixture.home.path.join(".config"));
+}
+
+#[test]
+fn restored_root_is_created_privately_without_following_links() {
+    let first = fixture();
+    let restored = first.home.prepare_restored_root("test").unwrap();
+    assert_eq!(restored, first.home.restored_root("test"));
+    let metadata = fs::symlink_metadata(&restored).unwrap();
+    assert_eq!(metadata.mode() & 0o777, 0o700);
+    assert!(first.home.prepare_restored_root("../escape").is_err());
+
+    let other = fixture();
+    let outside = other.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, other.home.path.join("Restored")).unwrap();
+    assert!(other.home.prepare_restored_root("test").is_err());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }

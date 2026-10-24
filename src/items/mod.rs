@@ -264,6 +264,7 @@ impl ResolvedItem {
             requested_by,
             record_seed,
             item: (self.id.len() <= MAX_RECORDED_ITEM_BYTES).then(|| self.id.clone()),
+            remap: None,
             label: Some(self.label.clone()),
         }
     }

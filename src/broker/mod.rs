@@ -131,6 +131,7 @@ impl BrokerScope {
             requested_by: self.caller(),
             record_seed,
             item: None,
+            remap: None,
             label,
         }
     }

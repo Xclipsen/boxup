@@ -10,6 +10,8 @@ pub mod domain;
 pub mod index;
 pub mod items;
 pub mod jobs;
+pub mod packages;
+pub mod recovery;
 pub mod rehearsal;
 pub mod restore;
 pub mod setup;

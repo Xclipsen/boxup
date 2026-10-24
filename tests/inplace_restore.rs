@@ -165,6 +165,7 @@ async fn real_borg_in_place_restore_keeps_previous_versions_and_swaps_back() {
         requested_by: binding.uid,
         record_seed: None,
         item: Some("omarchy-plugin:la.clock".into()),
+        remap: None,
         label: Some("Real Borg fixture".into()),
     };
     let record = restore_in_place(&backend, &config, &request, |_| {})
