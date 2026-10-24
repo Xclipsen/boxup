@@ -81,6 +81,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show cached versions of one archive path across indexed snapshots.
+    Versions {
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
     Restore(RestoreArgs),
     Mount {
         snapshot: String,
@@ -147,6 +153,23 @@ enum UiCommand {
         offset: usize,
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        /// Compare entries below $HOME with live metadata (no contents read).
+        #[arg(long)]
+        compare: bool,
+    },
+    /// Page through cached search results.
+    Search {
+        query: String,
+        #[arg(long)]
+        all_snapshots: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Cached version history of one archive path.
+    Versions {
+        path: String,
     },
 }
 
@@ -353,6 +376,7 @@ async fn run(mut cli: Cli) -> Result<()> {
             | Commands::Snapshots { .. }
             | Commands::Ls { .. }
             | Commands::Search { .. }
+            | Commands::Versions { .. }
     );
     let status_only = matches!(&command, Commands::Status { .. } | Commands::Ui { .. });
     let _index_lock = (checks_index && !status_only)
@@ -371,6 +395,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         Commands::Status { .. }
         | Commands::Ui { .. }
         | Commands::Search { .. }
+        | Commands::Versions { .. }
         | Commands::Audit { .. }
         | Commands::Doctor { .. }
         | Commands::Config { .. }
@@ -496,6 +521,9 @@ async fn run(mut cli: Cli) -> Result<()> {
                     println!("{}\t{}\t{}", result.snapshot, result.size, result.path);
                 }
             }
+        }
+        Commands::Versions { path, json } => {
+            print_versions(&config.index.path, &config.repository.location, &path, json)?;
         }
         Commands::Restore(args) => {
             if args.overwrite {
@@ -820,6 +848,9 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
                 }
             }
         }
+        Commands::Versions { path, json } => {
+            print_versions(&browse.index_path, &browse.repository_location, &path, json)?;
+        }
         Commands::Index {
             command: IndexCommand::Compact,
         } => {
@@ -838,7 +869,7 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
         Commands::Automation { .. } => unreachable!("automation is handled before index access"),
         Commands::Setup => unreachable!("setup is handled before browse profile discovery"),
         _ => bail!(
-            "--browse-config supports only backup, automation, status, snapshots, ls, search, index refresh, and rehearse"
+            "--browse-config supports only backup, automation, status, ui, snapshots, ls, search, versions, index refresh, and rehearse"
         ),
     }
     Ok(())
@@ -934,6 +965,7 @@ fn print_ui_command(
             parent,
             offset,
             limit,
+            compare: false,
         } => serde_json::to_value(boxup::ui::cached_directory(
             index_path,
             repository_location,
@@ -942,12 +974,142 @@ fn print_ui_command(
             offset,
             limit,
         )?)?,
+        UiCommand::Browse {
+            snapshot,
+            parent,
+            offset,
+            limit,
+            compare: true,
+        } => {
+            // Runs as the calling user; only paths below their home are compared.
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .context("HOME is unavailable")?;
+            serde_json::to_value(boxup::ui::cached_directory_compare(
+                index_path,
+                repository_location,
+                &snapshot,
+                &parent,
+                offset,
+                limit,
+                Some(&home),
+            )?)?
+        }
+        UiCommand::Search {
+            query,
+            all_snapshots,
+            offset,
+            limit,
+        } => serde_json::to_value(boxup::ui::cached_search(
+            index_path,
+            repository_location,
+            &query,
+            all_snapshots,
+            offset,
+            limit,
+        )?)?,
+        UiCommand::Versions { path } => serde_json::to_value(boxup::ui::cached_versions(
+            index_path,
+            repository_location,
+            &path,
+        )?)?,
     };
     println!(
         "{}",
         serde_json::to_string(&boxup::ui::success("local".into(), data)?)?
     );
     Ok(())
+}
+
+/// Print cached versions of one path; never contacts the repository.
+fn print_versions(
+    index_path: &Path,
+    repository_location: &str,
+    path: &str,
+    json: bool,
+) -> Result<()> {
+    let path = boxup::ui::archive_path(path)?;
+    let versions = boxup::ui::cached_versions(index_path, repository_location, &path)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "source": "cache",
+                "path": path,
+                "versions": versions,
+            }))?
+        );
+        return Ok(());
+    }
+    for line in versions_table(&path, &versions)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn versions_table(path: &str, versions: &[boxup::index::PathVersion]) -> Result<Vec<String>> {
+    // Index contents are untrusted; keep control characters off the terminal.
+    let printable = |value: &str| -> String {
+        value
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect()
+    };
+    let mut lines = vec![
+        "Cached index data, not live-validated; restores revalidate the live archive.".to_owned(),
+        format!("Path: {}", printable(path)),
+    ];
+    if versions.is_empty() {
+        lines.push("No indexed snapshot contains this path.".to_owned());
+        return Ok(lines);
+    }
+    let mut rows = vec![[
+        "FIRST SNAPSHOT".to_owned(),
+        "LAST SNAPSHOT".to_owned(),
+        "ARCHIVES".to_owned(),
+        "TYPE".to_owned(),
+        "SIZE".to_owned(),
+        "MODIFIED (UTC)".to_owned(),
+        "NOTE".to_owned(),
+    ]];
+    for version in versions {
+        rows.push([
+            printable(&version.first_snapshot),
+            printable(&version.last_snapshot),
+            version.snapshots.to_string(),
+            serde_json::to_value(version.kind)?
+                .as_str()
+                .unwrap_or("other")
+                .to_owned(),
+            human_bytes(version.size),
+            version.mtime.map_or_else(
+                || "-".to_owned(),
+                |mtime| mtime.format("%Y-%m-%d %H:%M:%S").to_string(),
+            ),
+            version
+                .deleted_after
+                .as_deref()
+                .map(|name| format!("missing from {}", printable(name)))
+                .unwrap_or_default(),
+        ]);
+    }
+    let mut widths = [0; 7];
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    for row in rows {
+        let line = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        lines.push(line.trim_end().to_owned());
+    }
+    Ok(lines)
 }
 
 fn print_status(status: StatusOutput, json: bool) -> Result<()> {
@@ -1330,6 +1492,7 @@ fn supports_auto_browse(command: &Commands) -> bool {
             | Commands::Ls { .. }
             | Commands::Search { .. }
             | Commands::Rehearse(_)
+            | Commands::Versions { .. }
             | Commands::Index {
                 command: IndexCommand::Refresh | IndexCommand::Compact,
             }
@@ -1943,6 +2106,121 @@ mod tests {
             })
         ));
         assert!(Cli::try_parse_from(["boxup", "rehearse", "--to", "/tmp"]).is_err());
+    }
+
+    #[test]
+    fn ui_search_versions_and_compare_parse_as_cache_only_commands() {
+        let cli = Cli::try_parse_from([
+            "boxup",
+            "ui",
+            "search",
+            "notes",
+            "--all-snapshots",
+            "--offset",
+            "5",
+            "--limit",
+            "10",
+        ])
+        .unwrap();
+        assert!(supports_auto_browse(&cli.command));
+        let Commands::Ui {
+            command:
+                UiCommand::Search {
+                    query,
+                    all_snapshots,
+                    offset,
+                    limit,
+                },
+        } = cli.command
+        else {
+            panic!("ui search was not parsed");
+        };
+        assert_eq!(
+            (query.as_str(), all_snapshots, offset, limit),
+            ("notes", true, 5, 10)
+        );
+
+        let cli = Cli::try_parse_from(["boxup", "ui", "search", "notes"]).unwrap();
+        let Commands::Ui {
+            command:
+                UiCommand::Search {
+                    all_snapshots,
+                    offset,
+                    limit,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("ui search defaults were not parsed");
+        };
+        assert_eq!((all_snapshots, offset, limit), (false, 0, 200));
+
+        let cli = Cli::try_parse_from(["boxup", "ui", "versions", "/home/user/file"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Ui {
+                command: UiCommand::Versions { ref path }
+            } if path == "/home/user/file"
+        ));
+
+        for (arguments, expected) in [
+            (&["boxup", "ui", "browse", "snap", "home"][..], false),
+            (
+                &["boxup", "ui", "browse", "snap", "home", "--compare"][..],
+                true,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            let Commands::Ui {
+                command: UiCommand::Browse { compare, .. },
+            } = cli.command
+            else {
+                panic!("ui browse was not parsed");
+            };
+            assert_eq!(compare, expected);
+        }
+    }
+
+    #[test]
+    fn versions_table_labels_cache_and_sanitizes_index_text() {
+        let day = |d| chrono::DateTime::UNIX_EPOCH + chrono::Duration::days(d);
+        let version = boxup::index::PathVersion {
+            kind: boxup::domain::FileType::File,
+            size: 2048,
+            mtime: Some(day(1)),
+            mode: None,
+            link_target: None,
+            first_snapshot: "host-a".into(),
+            last_snapshot: "host-\x1b[2Jb".into(),
+            first_seen: day(2),
+            last_seen: day(3),
+            snapshots: 2,
+            deleted_after: Some("host-c".into()),
+            deleted_seen: Some(day(4)),
+        };
+        let lines = versions_table("home/user/file", &[version]).unwrap();
+        assert!(lines[0].starts_with("Cached index data, not live-validated"));
+        assert_eq!(lines[1], "Path: home/user/file");
+        assert!(lines[2].starts_with("FIRST SNAPSHOT  LAST SNAPSHOT"));
+        assert_eq!(
+            lines[3],
+            "host-a          host-?[2Jb     2         file  2.0 KiB  1970-01-02 00:00:00  missing from host-c"
+        );
+        assert!(lines.iter().all(|line| !line.contains('\x1b')));
+        let empty = versions_table("home/user/file", &[]).unwrap();
+        assert_eq!(empty[2], "No indexed snapshot contains this path.");
+    }
+
+    #[test]
+    fn versions_is_cache_only_and_supports_browse_discovery() {
+        let cli = Cli::try_parse_from(["boxup", "versions", "home/user/file", "--json"]).unwrap();
+        assert!(supports_auto_browse(&cli.command));
+        assert!(delegated_operation(&cli.command).is_none());
+        let Commands::Versions { path, json } = cli.command else {
+            panic!("versions was not parsed");
+        };
+        assert_eq!((path.as_str(), json), ("home/user/file", true));
+        assert!(Cli::try_parse_from(["boxup", "versions"]).is_err());
     }
 
     #[test]

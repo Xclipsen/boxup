@@ -186,6 +186,7 @@ async fn handle(cli: Cli, request: UiRequest) -> Result<boxup::ui::UiEnvelope> {
             parent,
             offset,
             limit,
+            ..
         } => serde_json::to_value(cached_directory(
             &config.index.path,
             &config.repository.location,
