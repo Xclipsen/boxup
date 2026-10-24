@@ -5,6 +5,7 @@ pub mod borg;
 pub mod config;
 pub mod domain;
 pub mod index;
+pub mod items;
 pub mod jobs;
 pub mod restore;
 pub mod setup;
