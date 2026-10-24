@@ -53,8 +53,9 @@ Restores inside the user's own home therefore never ask for a password. System
 paths, other users' files, remapping another installation's home with
 `from_home`, disabling automation, and enabling it again after an administrator
 disabled it still require administrator authentication. The session broker
-serves one request per user at a time; send session requests one after another,
-because an overlapping one is answered with `busy`. If the session broker
+serves one repository request (restore, plan, preview, undo, redo, discard)
+per user at a time; an overlapping one is answered with `busy`. Cached reads
+may run concurrently. If the session broker
 answers `admin_required` already for `hello`, the user is not the profile's
 desktop user; use only the administrator broker for that host.
 

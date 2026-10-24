@@ -27,9 +27,11 @@ root-owned, non-writable `/etc/boxup/HOST.toml` system profile.
 non-root UID, and the root-owned rule `/etc/sudoers.d/boxup-backup-HOST-UID`
 written by `setup-backup-sudo` must exist. The bound home is that user's passwd
 home, which must be a real, canonical directory owned by the user and not
-writable by group or others. It serves one request per user at a time: while
-another request of the same user runs (a root-only lock
-`/run/boxup-session/UID.lock`), it answers `busy`. `boxup-remote` binds the
+writable by group or others. It serves one repository request per user at a
+time: while another restore, plan, preview or history change of the same user
+runs (a root-only lock `/run/boxup-session/UID.lock`), such a request is
+answered with `busy`. Cached reads (`hello`, `status`, `snapshots`, `browse`,
+`search`, `versions`, `items`, `restores`) are never blocked by it. `boxup-remote` binds the
 `--restore-home` directory as a real, canonical directory that is not writable by
 group or others. With pkexec, the client chose that directory, so it must also be
 the passwd home of `PKEXEC_UID` under the session rules; any other directory, or
@@ -470,7 +472,7 @@ below the caller's home and owned by the caller in the archive, otherwise
 | `confirmation_required` | `restore_replace` or `item_restore` without the `replace` confirmation. |
 | `apps_running` | `item_restore` refused because an application listed in the item's `requires_closed` is running; close it and retry. |
 | `not_in_snapshot` | `item_plan` or `item_restore`: the snapshot does not contain the item. |
-| `busy` | Another Boxup operation holds the repository lock, a backup or another exclusive job is waiting for it (new restores, plans and previews yield to waiting writers), or another session-broker request of the same user is still running. Retry later. |
+| `busy` | Another Boxup operation holds the repository lock, a backup or another exclusive job is waiting for it (new restores, plans and previews yield to waiting writers), or another restore, plan, preview or history change of the same user is still running in the session broker. Retry later. |
 | `cache_busy` | The local index is temporarily locked; retry. |
 | `stale_index` | The browsing cache is incomplete, stale or for another repository. |
 | `restore_destination` | The restore container could not be prepared. |

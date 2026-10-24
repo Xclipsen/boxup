@@ -82,6 +82,10 @@ pub enum UiRefusal {
     /// The live snapshot does not contain the requested item.
     #[error("the item is not in the snapshot")]
     NotInSnapshot,
+    #[error("unsupported UI protocol version")]
+    UnsupportedVersion,
+    #[error("replacement was not confirmed")]
+    ConfirmationRequired,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -191,6 +195,23 @@ pub enum UiAction {
 }
 
 impl UiAction {
+    /// Actions that run Borg or change the restore journal. Only these can
+    /// hold the repository lock long enough to delay backups.
+    pub fn uses_repository(&self) -> bool {
+        matches!(
+            self,
+            Self::RestoreCopy { .. }
+                | Self::RestorePlan { .. }
+                | Self::RestoreReplace { .. }
+                | Self::RestoreUndo { .. }
+                | Self::RestoreRedo { .. }
+                | Self::RestoreDiscard { .. }
+                | Self::ItemPlan { .. }
+                | Self::ItemRestore { .. }
+                | Self::Preview { .. }
+        )
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Hello => "hello",
@@ -252,7 +273,7 @@ fn default_page_limit() -> usize {
 pub fn validate_request(request: &UiRequest) -> Result<()> {
     ensure!(
         request.protocol == UI_PROTOCOL_VERSION,
-        "unsupported UI protocol version"
+        UiRefusal::UnsupportedVersion
     );
     ensure!(
         !request.request_id.is_empty() && request.request_id.len() <= 128,
@@ -740,6 +761,8 @@ pub fn classify_error(error: &anyhow::Error) -> &'static str {
         Some(UiRefusal::InvalidRequest(_)) => return "invalid_request",
         Some(UiRefusal::AppsRunning) => return "apps_running",
         Some(UiRefusal::NotInSnapshot) => return "not_in_snapshot",
+        Some(UiRefusal::UnsupportedVersion) => return "unsupported_version",
+        Some(UiRefusal::ConfirmationRequired) => return "confirmation_required",
         None => {}
     }
     let message = format!("{error:#}");
@@ -753,10 +776,6 @@ pub fn classify_error(error: &anyhow::Error) -> &'static str {
         "busy"
     } else if message.contains("index is") {
         "stale_index"
-    } else if message.contains("protocol") {
-        "unsupported_version"
-    } else if message.contains("confirmed") {
-        "confirmation_required"
     } else {
         "operation_failed"
     }
@@ -858,11 +877,51 @@ mod tests {
         for text in [
             "admin_required",
             "this action needs administrator authentication",
+            // Borg and SSH messages must not be mistaken for client errors.
+            "ssh: protocol error",
+            "repository write was not confirmed by the server",
         ] {
             assert_eq!(
                 classify_error(&anyhow::anyhow!("{text}")),
                 "operation_failed"
             );
+        }
+    }
+
+    #[test]
+    fn only_repository_actions_take_the_session_request_lock() {
+        let action = |value: serde_json::Value| {
+            serde_json::from_value::<UiRequest>(
+                serde_json::json!({
+                    "protocol": 1, "request_id": "t"
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+                .into_iter()
+                .chain(value.as_object().unwrap().clone())
+                .collect(),
+            )
+            .unwrap()
+            .action
+        };
+        for cached in [
+            serde_json::json!({"action": "hello"}),
+            serde_json::json!({"action": "status"}),
+            serde_json::json!({"action": "restores"}),
+            serde_json::json!({"action": "items", "snapshot": "s"}),
+            serde_json::json!({"action": "search", "query": "q"}),
+        ] {
+            assert!(!action(cached).uses_repository());
+        }
+        for repository in [
+            serde_json::json!({"action": "restore_plan", "snapshot": "s", "path": "p"}),
+            serde_json::json!({"action": "item_restore", "snapshot": "s", "item": "i",
+                "confirmation": "replace"}),
+            serde_json::json!({"action": "preview", "snapshot": "s", "path": "p"}),
+            serde_json::json!({"action": "restore_discard", "id": "x"}),
+        ] {
+            assert!(action(repository).uses_repository());
         }
     }
 

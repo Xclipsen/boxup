@@ -70,9 +70,14 @@ async fn handle(cli: &Cli, request: UiRequest) -> Result<UiEnvelope> {
         .filter(|uid| *uid != 0)
         .context("boxup-session requires a non-root PKEXEC_UID")?;
     authorize_desktop_user(Path::new(SUDOERS_DIR), profile, uid, 0)?;
-    // One request per desktop user at a time, held until the response is
-    // ready; a concurrent request is answered with `busy`.
-    let _request_lock = SessionRequestLock::acquire(Path::new(SESSION_LOCK_DIR), uid, 0)?;
+    // One repository request per desktop user at a time, held until the
+    // response is ready; a concurrent one is answered with `busy`. Cached
+    // reads stay concurrent so a panel can refresh while a restore runs.
+    let _request_lock = request
+        .action
+        .uses_repository()
+        .then(|| SessionRequestLock::acquire(Path::new(SESSION_LOCK_DIR), uid, 0))
+        .transpose()?;
     let user = User::from_uid(Uid::from_raw(uid))?.context("the calling user does not exist")?;
     let home = bind_session_home(&user.dir, uid)?;
 

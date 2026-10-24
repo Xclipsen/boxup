@@ -493,7 +493,7 @@ impl<'a> Broker<'a> {
             } => {
                 ensure!(
                     confirmation.eq_ignore_ascii_case("replace"),
-                    "replacement was not confirmed"
+                    UiRefusal::ConfirmationRequired
                 );
                 let paths = selection(path, paths)?;
                 self.confine_paths(&paths)?;
@@ -545,7 +545,7 @@ impl<'a> Broker<'a> {
             } => {
                 ensure!(
                     confirmation.eq_ignore_ascii_case("replace"),
-                    "replacement was not confirmed"
+                    UiRefusal::ConfirmationRequired
                 );
                 let item = self.resolve_item(backend, &snapshot, &item).await?;
                 ensure!(item.running_apps.is_empty(), UiRefusal::AppsRunning);
