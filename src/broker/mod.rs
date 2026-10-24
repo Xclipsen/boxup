@@ -290,7 +290,15 @@ impl From<&RestoreRecord> for RestoreSummary {
             kept_bytes: record.kept_bytes,
             can_undo: record.can_swap()
                 && matches!(record.state, RecordState::Applied | RecordState::Partial),
-            can_redo: record.can_swap() && record.state == RecordState::Undone,
+            // A partial record whose undo or redo stopped halfway can go
+            // forward again from the entries already taken back.
+            can_redo: record.can_swap()
+                && (record.state == RecordState::Undone
+                    || (record.state == RecordState::Partial
+                        && record
+                            .entries
+                            .iter()
+                            .any(|entry| entry.state == EntryState::Reverted))),
             can_discard: matches!(
                 record.state,
                 RecordState::Applied
