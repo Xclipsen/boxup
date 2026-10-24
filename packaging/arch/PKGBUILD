@@ -6,7 +6,7 @@ pkgdesc='Policy-focused Borg 1.4 backup frontend'
 arch=('x86_64' 'aarch64')
 license=('MIT')
 url='https://github.com/Xclipsen/boxup'
-depends=('acl' 'bash-completion' 'borg>=1.4' 'curl' 'fuse3' 'openssh' 'polkit' 'python' 'python-pyfuse3' 'rsync' 'sqlite' 'sudo' 'systemd')
+depends=('acl' 'age' 'bash-completion' 'borg>=1.4' 'curl' 'fuse3' 'openssh' 'polkit' 'python' 'python-pyfuse3' 'rsync' 'sqlite' 'sudo' 'systemd' 'tar')
 optdepends=('docker: Docker consistency snapshots')
 makedepends=('rust>=1.85')
 options=('!debug')

@@ -67,6 +67,17 @@ enum Operation {
         #[arg(required = true)]
         paths: Vec<String>,
     },
+    /// Encrypt this profile's recovery material for at least two recipients.
+    RecoveryBundle {
+        #[arg(long = "recipients-file", value_name = "FILE", required = true)]
+        recipients_files: Vec<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+    },
+    /// Print the package lists recorded in one archive's inventory as JSON.
+    PackagesInventory {
+        snapshot: String,
+    },
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -148,6 +159,13 @@ async fn run() -> Result<()> {
         None
     };
     let backend = BorgBackend::new(&config);
+    if let Operation::PackagesInventory { snapshot } = &cli.operation {
+        // A kept local inventory needs no repository access; otherwise the
+        // inventory is restored from the live-validated archive.
+        let archived = boxup::packages::load_archived(&backend, &config, snapshot).await?;
+        println!("{}", serde_json::to_string(&archived)?);
+        return Ok(());
+    }
     if matches!(&cli.operation, Operation::IndexDue) {
         let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
         JobRunner::new(&config, &backend, &index)
@@ -309,9 +327,43 @@ async fn run() -> Result<()> {
         Operation::RestoreOverwrite { snapshot, paths } => {
             boxup::restore::restore_overwrite_root(&backend, &config, &snapshot, &paths).await?;
         }
+        Operation::RecoveryBundle {
+            recipients_files,
+            out,
+        } => {
+            let summary = boxup::recovery::create_bundle(
+                &backend,
+                &config,
+                &boxup::recovery::BundleRequest {
+                    recipients_files,
+                    out,
+                    owner: invoking_user()?,
+                },
+            )
+            .await?;
+            print!("{}", summary.render_text());
+        }
+        Operation::PackagesInventory { .. } => {
+            unreachable!("package inventories are handled before Borg preflight")
+        }
         Operation::Prepare | Operation::ValidateConfig | Operation::PrintSchedule => unreachable!(),
     }
     Ok(())
+}
+
+/// Account that started this helper through pkexec or sudo; root otherwise.
+/// It only selects who receives an encrypted recovery bundle and which
+/// recipient files and output directory are acceptable.
+fn invoking_user() -> Result<u32> {
+    for variable in ["PKEXEC_UID", "SUDO_UID"] {
+        if let Some(value) = std::env::var_os(variable) {
+            return value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .with_context(|| format!("invalid {variable}"));
+        }
+    }
+    Ok(0)
 }
 
 fn write_backup_event(
@@ -544,6 +596,56 @@ mod tests {
         };
         assert_eq!(snapshot, "desktop-archive");
         assert_eq!(paths, ["-literal"]);
+    }
+
+    #[test]
+    fn recovery_and_package_operations_are_fixed() {
+        let cli = Cli::try_parse_from([
+            "boxup-root",
+            "--config",
+            "/etc/boxup/desktop.toml",
+            "recovery-bundle",
+            "--recipients-file",
+            "/home/user/local.txt",
+            "--recipients-file",
+            "/home/user/offline.txt",
+            "--out",
+            "/home/user/desktop.age",
+        ])
+        .unwrap();
+        let Operation::RecoveryBundle {
+            recipients_files,
+            out,
+        } = cli.operation
+        else {
+            panic!("recovery-bundle was not parsed");
+        };
+        assert_eq!(recipients_files.len(), 2);
+        assert_eq!(out, Path::new("/home/user/desktop.age"));
+        assert!(
+            Cli::try_parse_from([
+                "boxup-root",
+                "--config",
+                "/etc/boxup/desktop.toml",
+                "recovery-bundle",
+                "--out",
+                "/home/user/desktop.age",
+            ])
+            .is_err()
+        );
+
+        let cli = Cli::try_parse_from([
+            "boxup-root",
+            "--config",
+            "/etc/boxup/desktop.toml",
+            "packages-inventory",
+            "desktop-archive",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.operation,
+            Operation::PackagesInventory { snapshot } if snapshot == "desktop-archive"
+        ));
     }
 
     #[test]

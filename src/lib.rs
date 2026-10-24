@@ -6,6 +6,8 @@ pub mod config;
 pub mod domain;
 pub mod index;
 pub mod jobs;
+pub mod packages;
+pub mod recovery;
 pub mod restore;
 pub mod setup;
 pub mod ui;
