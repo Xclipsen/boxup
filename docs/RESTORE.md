@@ -45,13 +45,18 @@ administrator authentication. For an installed system profile
   - every archived entry at or below a selection must belong to the caller;
   - foreign groups are mapped to the caller's group, setuid/setgid bits and file
     capabilities are removed;
+  - every live path that is replaced, the directory it is published in and the
+    directories of its kept version must belong to the caller, checked again
+    right before each rename;
   - previous versions must be kept inside the home, so the targets must be on the
     home's filesystem;
   - undo, redo and discard apply only to the caller's own restores whose targets
-    and kept versions are inside the home;
+    and kept versions are inside the home; discard deletes nothing inside a
+    directory of another user;
   - automation may be enabled, never disabled, and not enabled again after an
     administrator disabled it;
-  - one request per user runs at a time; an overlapping request gets `busy`.
+  - one restore, plan, preview or history change per user runs at a time; an
+    overlapping one gets `busy`.
 - **Administrator broker** (`/usr/lib/boxup/boxup-remote`, Polkit `auth_admin`
   locally or an SSH forced command). It may restore any permitted path, keeps the
   archived owner, mode and attributes of in-place restores, may restore other
@@ -156,25 +161,33 @@ Type changes are allowed, so an archived directory may replace a current file or
 link and the other way round; the previous version is kept like any other.
 Symlinks are restored and replaced as links and never followed. Target parents
 must be real directories without symlink components, and a target that is a
-FIFO, socket or device is refused. A selection may not overlap
-`~/Restored/Boxup/HOST`.
+FIFO, socket or device is refused. A target that is or contains a mount point is
+refused when planning and again before publication; unmount it first, because
+renaming the tree would carry the mount into the kept version. A selection may
+not overlap `~/Restored/Boxup/HOST`, and one restore publishes at most 1000
+paths.
 
 Publication steps:
 
-1. Live validation, plan and limit checks; stage on the target filesystem.
+1. Live validation, plan and limit checks; stage on the target filesystem and
+   record the restore as `prepared` in `STATE/restores/ID.json`.
 2. Extract every selected path, verify it against the live manifest and apply
    the scope rules (session confinement or home remapping).
-3. Revalidate the archive ID and record the restore in `STATE/restores/ID.json`.
-4. For each published path, `renameat2(RENAME_EXCHANGE)` swaps the staged tree
-   with the live path (`RENAME_NOREPLACE` when nothing exists), then the previous
-   version is renamed into the kept directory. Nothing is copied, so kept
-   versions retain their exact metadata.
+3. Revalidate the archive ID and mark the record `publishing`.
+4. For each published path, Boxup records what is live, then
+   `renameat2(RENAME_EXCHANGE)` swaps the staged tree with the live path
+   (`RENAME_NOREPLACE` when nothing exists), and the previous version is renamed
+   into the kept directory. Nothing is copied, so kept versions retain their
+   exact metadata.
 
 All paths are staged and verified before the first one is published. If a later
 path fails, the paths already published are swapped back automatically and the
-restore is recorded as `failed`. Each path is atomic on its own; a power loss
-between two paths leaves a `partial` restore (see
-[Crash Recovery](#crash-recovery)). Prefer one logical directory per restore.
+restore is recorded as `failed`. If a path cannot be swapped back, the restore
+is recorded as `partial`; a previous version that could not be moved to its kept
+location stays in the root-only staging directory and is never deleted. Each
+path is atomic on its own; a power loss between two paths leaves a `partial`
+restore (see [Crash Recovery](#crash-recovery)). Prefer one logical directory
+per restore.
 
 ### Kept Versions
 
@@ -193,7 +206,8 @@ Previous versions are kept per restore ID and never deleted automatically:
   system profiles. These are excluded from later backups.
 
 `boxup restores` shows the size of the kept versions; `boxup restores discard ID`
-deletes them.
+deletes them. Deletion and size counting work through directory descriptors:
+they never follow a symlink, at any level, and never enter another filesystem.
 
 ## Restore History: Undo, Redo, Discard
 
@@ -208,7 +222,7 @@ boxup restores discard ID
 |---|---|---|
 | `applied` | The archived versions are live; previous versions are kept. | undo, discard |
 | `undone` | The previous versions are live again; the archived versions are kept. | redo, discard |
-| `partial` | An interrupted publication was reconciled; some paths are live. | undo, discard |
+| `partial` | An interrupted publication was reconciled, or a failed one could not be fully reverted; some paths are live. | undo, discard |
 | `failed` | Failed before or during publication and fully reverted. | discard |
 | `discarded` | The kept versions were deleted. | none |
 | `prepared`, `publishing` | Transient; seen only before crash reconciliation. | none |
@@ -217,30 +231,41 @@ Undo swaps every published path with its kept location again, in reverse order;
 redo swaps them forward. Both are local renames that do not contact the
 repository. Whatever is live at that moment is moved into the kept location, so
 changes made after the restore are kept, not lost. A path that the restore
-created disappears again on undo. If one swap fails, the swaps already done are
-reversed and the state stays unchanged.
+created disappears again on undo. A path whose kept version was deleted is
+refused instead of being moved away. If one swap fails, the swaps already done
+are reversed and the state stays unchanged.
+
+Restores of the same path, or of a path inside another restored path, must be
+undone and redone newest first: Boxup refuses to undo or redo a restore while a
+newer overlapping restore is `applied` or `partial` ("undo the newer restore ID
+first"). This keeps every kept version in the restore it belongs to.
 
 Discard deletes the restore's kept directory and leaves the live files as they
-are. After an undo, the kept directory holds the archived versions instead.
+are. After an undo, the kept directory holds the archived versions instead;
+with the newest-first order above this also holds for overlapping restores.
 Discarded restores can no longer be undone or redone.
 
 Records live in the root-only state directory (`/var/lib/boxup/HOST/restores`
 for system profiles) and list the archive, archive ID, item, label, requesting
 UID, targets and kept locations. A journal lock serializes restores, undo, redo,
-discard and recovery. `boxup restores` lists at most the 500 newest records; the
-session scope lists only the caller's.
+discard and recovery; a restore holds it while it extracts, and other requests
+wait at most a few seconds before failing with "another Boxup operation".
+`boxup restores` lists at most the 500 newest records; the session scope lists
+only the caller's. Crash recovery and the overlap check read every record.
 
 ### Crash Recovery
 
 The next restore, history listing, undo, redo or discard reconciles interrupted
 records first:
 
-- `prepared` (nothing was published): staging is removed, the record becomes
-  `failed`.
-- `publishing`: every path whose staged tree is live is marked published and its
-  previous version is moved to the kept location if that had not happened yet;
-  staging is removed. The record becomes `partial` when at least one path is
-  live, otherwise `failed`.
+- `prepared` (nothing was published): staging and the empty kept directory are
+  removed, the record becomes `failed`.
+- `publishing`: every path whose staged tree is live is marked published, and
+  whatever its staged path still holds is its previous version, which is moved
+  to the kept location, even if the target did not exist when the restore was
+  planned. Staging is removed only when no previous version remains in it. The
+  record becomes `partial` when at least one path is live or a previous version
+  had to stay in staging, otherwise `failed`.
 
 A `partial` restore mixes archived and previous versions. Inspect the listed
 targets, then either undo it or restore the remaining paths with a new restore.
