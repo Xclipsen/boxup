@@ -246,7 +246,7 @@ async fn follow_link<B: Backend + ?Sized>(
     detect_repository: bool,
 ) -> Result<FollowedLink> {
     let home_prefix = context.home_prefix();
-    let viewer = context.process_owner;
+    let viewer = context.viewer();
     let mut followed = FollowedLink::default();
     match classify_link(link, target, home_prefix) {
         LinkTarget::Invalid => followed.notes.push(
@@ -409,7 +409,7 @@ fn archived_executable(item: &ArchiveItem) -> bool {
             .is_some_and(|mode| mode & 0o100 != 0)
 }
 
-fn live_executable(path: &Path, viewer: Option<u32>) -> bool {
+fn live_executable(path: &Path, viewer: Option<Viewer<'_>>) -> bool {
     matches!(
         visible_entry(path, viewer),
         LiveEntry::Present { regular: true, mode } if mode & 0o100 != 0
@@ -428,14 +428,22 @@ pub(super) enum LiveEntry {
     Unknown,
 }
 
+/// The user on whose behalf a live lookup discloses existence.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Viewer<'a> {
+    pub uid: u32,
+    /// Primary and supplementary group IDs; `None` when unknown.
+    pub groups: Option<&'a [u32]>,
+}
+
 /// Look up an absolute `path` without following links, on behalf of
 /// `viewer`. Every directory on the way must be a real directory that
-/// everyone may search, or that `viewer` owns and may search, like the
-/// public-only walk of [`read_public_file`]. Otherwise the result is
-/// [`LiveEntry::Unknown`], so a root broker does not reveal whether, for
-/// example, a path below `/root` exists. A link as the last component is also
-/// `Unknown`, because whether it resolves would need following it.
-pub(super) fn visible_entry(path: &Path, viewer: Option<u32>) -> LiveEntry {
+/// `viewer`, or without one everyone, may search (see [`searchable_by`]).
+/// Otherwise the result is [`LiveEntry::Unknown`], so a root broker does not
+/// reveal whether, for example, a path below `/root` exists. A link as the
+/// last component is also `Unknown`, because whether it resolves would need
+/// following it.
+pub(super) fn visible_entry(path: &Path, viewer: Option<Viewer<'_>>) -> LiveEntry {
     let mut names = Vec::new();
     for component in path.components() {
         match component {
@@ -494,16 +502,48 @@ pub(super) fn visible_entry(path: &Path, viewer: Option<u32>) -> LiveEntry {
 }
 
 /// Whether `viewer` (or, without one, everyone) may search `directory`, from
-/// its owner and other permission bits.
-fn searchable_by(directory: &File, viewer: Option<u32>) -> bool {
-    directory.metadata().is_ok_and(|metadata| {
-        let bit = if viewer == Some(metadata.uid()) {
-            0o100
-        } else {
-            0o001
-        };
-        metadata.is_dir() && metadata.mode() & bit != 0
-    })
+/// the permission class the kernel would apply: owner bits for its owner,
+/// group bits when the directory's group is one of the viewer's groups,
+/// other bits otherwise. When the viewer's groups are unknown, or for
+/// everyone, both the group and the other class must allow it. An access
+/// ACL can grant or deny named users and groups individually, so any
+/// directory with one is not searchable for anyone but its owner (whose
+/// class an ACL never changes); this fails closed.
+pub(super) fn searchable_by(directory: &File, viewer: Option<Viewer<'_>>) -> bool {
+    let Ok(metadata) = directory.metadata() else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
+    }
+    let mode = metadata.mode();
+    if viewer.is_some_and(|viewer| viewer.uid == metadata.uid()) {
+        return mode & 0o100 != 0;
+    }
+    if has_access_acl(directory) {
+        return false;
+    }
+    match viewer.and_then(|viewer| viewer.groups) {
+        Some(groups) if groups.contains(&metadata.gid()) => mode & 0o010 != 0,
+        Some(_) => mode & 0o001 != 0,
+        None => mode & 0o011 == 0o011,
+    }
+}
+
+/// Whether `file` has a POSIX access ACL. Errors other than "no ACL" or
+/// "not supported" count as an ACL, so callers fail closed.
+pub(super) fn has_access_acl(file: &File) -> bool {
+    // SAFETY: a size query with a null buffer of length zero only reads the
+    // valid descriptor and the NUL-terminated name.
+    let size = unsafe {
+        libc::fgetxattr(
+            std::os::fd::AsRawFd::as_raw_fd(file),
+            c"system.posix_acl_access".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    size >= 0 || !matches!(Errno::last(), Errno::ENODATA | Errno::EOPNOTSUPP)
 }
 
 struct PluginManifest {
@@ -849,7 +889,8 @@ pub(super) async fn resolve_theme<B: Backend + ?Sized>(
 /// Read a small regular file that every local user may read, such as the
 /// manifest of a plugin installed by a package. Each directory is opened
 /// relative to its parent without following links and must be searchable by
-/// everyone; the file must be world-readable. This keeps a privileged caller
+/// everyone ([`searchable_by`] without a viewer); the file must be readable
+/// by its group and others and carry no ACL. This keeps a privileged caller
 /// from disclosing data an unprivileged user could not read. Returns `None`
 /// when the file is absent or not public.
 pub(super) fn read_public_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
@@ -861,7 +902,7 @@ pub(super) fn read_public_file(path: &Path, max_bytes: u64) -> Result<Option<Vec
     let parent = canonical.parent().context("public file has no parent")?;
     let name = canonical.file_name().context("public file has no name")?;
     let mut directory = File::open("/")?;
-    if directory.metadata()?.mode() & 0o001 == 0 {
+    if !searchable_by(&directory, None) {
         return Ok(None);
     }
     for component in parent.components() {
@@ -878,7 +919,7 @@ pub(super) fn read_public_file(path: &Path, max_bytes: u64) -> Result<Option<Vec
             Err(Errno::ENOENT | Errno::ELOOP | Errno::ENOTDIR | Errno::EACCES) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if child.metadata()?.mode() & 0o001 == 0 {
+        if !searchable_by(&child, None) {
             return Ok(None);
         }
         directory = child;
@@ -902,7 +943,11 @@ pub(super) fn read_public_file(path: &Path, max_bytes: u64) -> Result<Option<Vec
         Err(error) => return Err(error.into()),
     };
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.mode() & 0o004 == 0 || metadata.len() > max_bytes {
+    if !metadata.is_file()
+        || metadata.mode() & 0o044 != 0o044
+        || has_access_acl(&file)
+        || metadata.len() > max_bytes
+    {
         return Ok(None);
     }
     let mut content = Vec::new();

@@ -925,8 +925,9 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
         println!("{}", snapshot.name);
         return Ok(());
     }
-    // Read-only reports run before taking the state lock so an active backup
-    // never blocks them.
+    // The browse user never opens the root profile's repository lock: it
+    // could hold it and stall root's backups. Cached reads rely on SQLite
+    // read transactions; status tests the root-written activity file.
     match &command {
         Commands::Doctor { json } => return run_browse_doctor(&browse, *json),
         Commands::Audit {
@@ -944,10 +945,6 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
         !matches!(&command, Commands::Restore(_)),
         "restore --to and --overwrite need an explicit --config /etc/boxup/HOST.toml; omit --to to restore into ~/Restored/Boxup/HOST"
     );
-    let status_only = matches!(&command, Commands::Status { .. } | Commands::Ui { .. });
-    let lock = (!status_only)
-        .then(|| LocalLock::acquire(&browse.state_dir, LockMode::Shared))
-        .transpose()?;
     let index_exists = Index::exists(&browse.index_path);
     let index_usable = if index_exists && !matches!(&command, Commands::Ui { .. }) {
         cached_index_is_usable(
@@ -1059,11 +1056,9 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
         Commands::Index {
             command: IndexCommand::Refresh,
         } => {
-            drop(lock);
             invoke_root_operation(&browse.system_profile, RootOperation::IndexRefresh).await?;
         }
         Commands::Rehearse(args) => {
-            drop(lock);
             invoke_root_operation(&browse.system_profile, RootOperation::rehearse(args)).await?;
         }
         Commands::Automation { .. } => unreachable!("automation is handled before index access"),

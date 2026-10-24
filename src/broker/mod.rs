@@ -44,12 +44,12 @@ mod system;
 mod tests;
 
 pub use auth::{
-    AUTOMATION_DISABLED_MARKER, SESSION_LOCK_DIR, SUDOERS_DIR, SessionRequestLock,
-    authorize_desktop_user, bind_admin_restore_home, bind_pkexec_restore_home, bind_session_home,
-    desktop_user_rule, ensure_automation_not_disabled, parse_pkexec_uid, validate_profile_path,
+    SESSION_LOCK_DIR, SUDOERS_DIR, SessionRequestLock, authorize_desktop_user,
+    bind_admin_restore_home, bind_pkexec_restore_home, bind_session_home, desktop_user_rule,
+    parse_pkexec_uid, validate_profile_path,
 };
 pub use home::{normalize_user_copy, prepare_restore_containers, restore_target};
-pub use system::{SystemOps, Systemd};
+pub use system::{AUTOMATION_ADMIN_DISABLED_STATUS, AutomationChange, SystemOps, Systemd};
 
 pub const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 /// Largest archived file a `preview` reads.
@@ -193,7 +193,11 @@ impl BrokerScope {
     /// cannot be read are skipped with a warning note.
     pub fn item_context(&self) -> Result<(ItemContext, Vec<ItemNote>)> {
         let home = self.home();
-        let context = ItemContext::new(&home.archive_prefix()?)?.with_process_owner(home.uid);
+        let mut context = ItemContext::new(&home.archive_prefix()?)?.with_process_owner(home.uid);
+        // Unknown groups make live lookups stricter, never wider.
+        if let Some(groups) = crate::items::user_groups(home.uid) {
+            context = context.with_viewer_groups(groups);
+        }
         let custom =
             load_custom_items(home).and_then(|items| context.clone().with_custom_items(items));
         Ok(match custom {
@@ -445,13 +449,18 @@ impl<'a> Broker<'a> {
             UiAction::AutomationSet { enabled } => {
                 // Disabling silently stops unattended backups, so only an
                 // administrator may do it; a session may only turn them on,
-                // and not after an administrator turned them off.
-                if !enabled {
+                // and not after an administrator turned them off. The helper
+                // checks that marker under the lock that serializes all
+                // automation changes, so a concurrent disable always wins.
+                let change = if !enabled {
                     self.require_admin()?;
+                    AutomationChange::Disable
                 } else if matches!(self.scope, BrokerScope::Session { .. }) {
-                    ensure_automation_not_disabled(&config.backup.state_dir)?;
-                }
-                self.system.set_automation(host, enabled)?;
+                    AutomationChange::EnableUnlessAdminDisabled
+                } else {
+                    AutomationChange::Enable
+                };
+                self.system.set_automation(host, change)?;
                 json!({"enabled": enabled})
             }
             UiAction::RestoreCopy {
