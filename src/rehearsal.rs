@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -636,9 +636,11 @@ impl Workspace {
         let parent = staging.parent().context("restore staging has no parent")?;
         let prefix = workspace_prefix(staging)?;
         remove_stale_workspaces(parent, &prefix);
+        // An explicit mode: tempfile otherwise applies the caller's umask.
         let directory = tempfile::Builder::new()
             .prefix(&prefix)
             .rand_bytes(WORKSPACE_RANDOM_LENGTH)
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)
             .with_context(|| {
                 format!(
@@ -767,7 +769,7 @@ fn remove_stale_workspaces(parent: &Path, prefix: &str) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     use std::time::SystemTime;
 
     use async_trait::async_trait;

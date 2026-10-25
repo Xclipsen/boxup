@@ -244,7 +244,10 @@ impl Backend for FakeArchive {
                     fs::create_dir_all(&target)?;
                     fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
                 }
-                FakeEntry::File(content) => fs::write(&target, content)?,
+                FakeEntry::File(content) => {
+                    fs::write(&target, content)?;
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+                }
                 FakeEntry::Executable(content) => {
                     fs::write(&target, content)?;
                     fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
