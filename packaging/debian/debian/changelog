@@ -1,3 +1,13 @@
+boxup (0.3.0-1) unstable; urgency=medium
+
+  * Replace the TUI with the JSON UI protocol and its admin and session brokers.
+  * Add journaled in-place restores with undo, redo and discard, restore items,
+    cached search, path versions, previews and live comparison.
+  * Add doctor, source audit, restore rehearsal, webhook and healthcheck
+    notifications, recovery bundles and archived package diffs.
+
+ -- Xclipsen <101043764+Xclipsen@users.noreply.github.com>  Sun, 25 Oct 2026 00:00:00 +0000
+
 boxup (0.2.0-1) unstable; urgency=medium
 
   * Add the backup dashboard, foreground progress, and safe-copy restore.

@@ -111,7 +111,7 @@ authentication.
 ```
 
 ```json
-{"boxup_version": "0.2.0", "protocol": 1, "host": "desktop", "scope": "session",
+{"boxup_version": "0.3.0", "protocol": 1, "host": "desktop", "scope": "session",
  "home": "/home/alice",
  "capabilities": ["hello", "status", "snapshots", "browse", "backup_start",
    "index_refresh_start", "automation_set", "restore_copy", "restore_plan",

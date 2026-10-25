@@ -1,6 +1,6 @@
 # Maintainer: Xclipsen <101043764+Xclipsen@users.noreply.github.com>
 pkgname=boxup
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Policy-focused Borg 1.4 backup frontend'
 arch=('x86_64' 'aarch64')
@@ -12,7 +12,7 @@ makedepends=('rust>=1.85')
 options=('!debug')
 install=boxup.install
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('55f607c11f60e0fae8df2a87d7885697dc1b1c10124393ea93e911bc2d01997e')
+sha256sums=('0447e9ad9b9d16c501225713211ca768498c0f89c94a1bf58030387d357d1402')
 
 prepare() {
   cd "$pkgname-$pkgver"

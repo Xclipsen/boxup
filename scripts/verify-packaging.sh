@@ -3,8 +3,8 @@ set -eu
 
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 output_dir=${BOXUP_OUTPUT_DIR:-"$project_dir/dist"}
-archive="$output_dir/boxup-0.2.0.tar.gz"
-arch_archive="$project_dir/packaging/arch/boxup-0.2.0.tar.gz"
+archive="$output_dir/boxup-0.3.0.tar.gz"
+arch_archive="$project_dir/packaging/arch/boxup-0.3.0.tar.gz"
 pkgbuild="$project_dir/packaging/arch/PKGBUILD"
 debian_control="$project_dir/packaging/debian/debian/control"
 debian_rules="$project_dir/packaging/debian/debian/rules"
@@ -16,18 +16,18 @@ build_tmp_root=$(CDPATH='' cd -- "$build_tmp_root" && pwd)
 fresh_dir=$(mktemp -d "$build_tmp_root/boxup-packaging.XXXXXX")
 trap 'rm -rf "$fresh_dir"' EXIT HUP INT TERM
 
-(cd "$output_dir" && sha256sum -c boxup-0.2.0.tar.gz.sha256 >/dev/null)
+(cd "$output_dir" && sha256sum -c boxup-0.3.0.tar.gz.sha256 >/dev/null)
 checksum=$(sha256sum "$archive" | cut -d ' ' -f 1)
 cmp -s "$archive" "$arch_archive"
 SOURCE_DATE_EPOCH=0 BOXUP_OUTPUT_DIR="$fresh_dir" \
   sh "$project_dir/scripts/make-source-archive.sh" >/dev/null
-cmp -s "$archive" "$fresh_dir/boxup-0.2.0.tar.gz" || {
+cmp -s "$archive" "$fresh_dir/boxup-0.3.0.tar.gz" || {
   printf '%s\n' 'Prepared source archive is stale relative to the current worktree.' >&2
   exit 1
 }
 tar -tzf "$archive" \
-  boxup-0.2.0/scripts/setup-automation.sh \
-  boxup-0.2.0/tests/setup-automation.sh >/dev/null
+  boxup-0.3.0/scripts/setup-automation.sh \
+  boxup-0.3.0/tests/setup-automation.sh >/dev/null
 grep -Fqx "sha256sums=('$checksum')" "$pkgbuild"
 if grep -Fq 'SKIP' "$pkgbuild"; then
   printf '%s\n' 'PKGBUILD may not skip source checksum verification.' >&2
