@@ -382,7 +382,9 @@ done
 exec 8<"$automation_lock"
 /usr/bin/flock -x 8
 : >"$systemctl_log"
-run_helper "$profile" enable --unless-admin-disabled \
+# Run the helper directly: dash keeps a saved copy of descriptor 8 in a
+# backgrounded function call, which would keep the lock held.
+sh "$helper" "$profile" enable --unless-admin-disabled \
   </dev/null >"$work_dir/waiting.out" 2>&1 8<&- &
 waiting=$!
 sleep 1
@@ -396,6 +398,7 @@ status=0
 wait "$waiting" || status=$?
 if [ "$status" -ne 3 ] || [ -s "$systemctl_log" ]; then
   printf '%s\n' 'A waiting session enable ignored a disable recorded meanwhile.' >&2
+  printf 'status %s: %s\n' "$status" "$(cat "$work_dir/waiting.out")" >&2
   exit 1
 fi
 rm -f "$disabled_marker"
