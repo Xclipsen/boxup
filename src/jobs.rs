@@ -810,24 +810,26 @@ impl LocalLock {
 
     /// Writer: intent lock (kept in `intent` across polling attempts), then
     /// the repository lock, then release the intent and mark the activity.
-    fn acquire_exclusive(state_dir: &Path, intent: &mut Option<File>) -> Result<Self> {
+    fn acquire_exclusive(state_dir: &Path, intent: &mut Option<IntentLock>) -> Result<Self> {
         create_private_dir(state_dir)?;
         if intent.is_none() {
             let path = state_dir.join(INTENT_LOCK_FILE);
             let file = open_lock_file(&path)?;
             try_flock(&file, libc::LOCK_EX, &path)?;
-            *intent = Some(file);
+            *intent = Some(IntentLock(file));
         }
         let path = state_dir.join(LOCK_FILE);
         let file = open_lock_file(&path)?;
         try_flock(&file, libc::LOCK_EX, &path)?;
         *intent = None;
-        let activity = hold_activity(state_dir)?;
-        Ok(Self {
+        // Built first, so a failure below still unlocks explicitly.
+        let mut lock = Self {
             file,
             shared: None,
-            _activity: Some(activity),
-        })
+            _activity: None,
+        };
+        lock._activity = Some(hold_activity(state_dir)?);
+        Ok(lock)
     }
 
     /// Reader: intent lock shared without waiting (refused while a writer
@@ -845,7 +847,7 @@ impl LocalLock {
             let intent_path = state_dir.join(INTENT_LOCK_FILE);
             let file = open_lock_file(&intent_path)?;
             try_flock(&file, libc::LOCK_SH, &intent_path)?;
-            Some(file)
+            Some(IntentLock(file))
         };
         let file = open_lock_file(&path)?;
         try_flock(&file, libc::LOCK_SH, &path)?;
@@ -879,6 +881,20 @@ impl LocalLock {
             Err(error) => {
                 Err(error).with_context(|| format!("failed to inspect {}", path.display()))
             }
+        }
+    }
+}
+
+/// A held writer-intent lock, released explicitly: closing alone would leave
+/// it held by a child process forked in the meantime until that child
+/// executes.
+struct IntentLock(File);
+
+impl Drop for IntentLock {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor remains valid until after Drop returns.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
     }
 }
@@ -2452,7 +2468,7 @@ mod tests {
         let next = waiting.await.unwrap().unwrap();
         assert!(LocalLock::acquire(temp.path(), LockMode::Exclusive).is_err());
         drop(next);
-        assert!(LocalLock::acquire(temp.path(), LockMode::Exclusive).is_ok());
+        LocalLock::acquire(temp.path(), LockMode::Exclusive).unwrap();
     }
 
     #[tokio::test]
