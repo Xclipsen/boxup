@@ -440,7 +440,8 @@ user's home whose last component is `install`. Anything else is displayed at mos
 ```
 
 Cache-only search of the newest cached snapshot, or of all snapshots with
-`all_snapshots: true`:
+`all_snapshots: true`. The query matches file and folder names; a query
+containing `/` must also occur in the archive path:
 
 ```json
 {"source": "cache",

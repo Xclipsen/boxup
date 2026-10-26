@@ -113,6 +113,8 @@ src/domain.rs
 src/index.rs
 src/index/query.rs
 src/index/storage.rs
+src/index/test_support.rs
+src/index/tree.rs
 src/items/catalog.rs
 src/items/mod.rs
 src/items/omarchy.rs
@@ -145,6 +147,7 @@ tests/inplace_restore.rs
 tests/setup-automation.sh
 tests/fixtures/archive-list.jsonl
 tests/fixtures/index-v4.sql
+tests/fixtures/index-v5.sql
 tests/fixtures/create.json
 tests/fixtures/diff.jsonl
 tests/fixtures/repository-list.json

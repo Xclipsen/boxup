@@ -225,27 +225,34 @@ can also run `boxup index refresh` explicitly. When a single installed browse
 descriptor is discovered, it automatically delegates to its matching system
 profile.
 
-New browsing indexes store each path and its full-text search data once, shared
-by all archive versions. Per-archive file metadata remains separate, so browsing
-and searching older backups still works. Existing indexes stay usable in their
-original format; ordinary backups and status calls do not rewrite them.
+The browsing index stores every entry name, every path and every distinct file
+metadata once and records which consecutive archives hold each version. A file
+that did not change between backups therefore costs nothing per archive, and
+browsing, searching and version history still cover every indexed archive. A
+desktop index of about 90 million archive entries shrinks from roughly 10 GB in
+the previous format to well under 1 GB.
 
-To convert an existing index and reclaim unused database pages, run:
+Indexes of older formats are converted by the next index refresh. Until then
+cached browsing is unavailable and commands fall back to live listings;
+ordinary backups and status calls never rewrite the index. To convert on demand
+and reclaim unused database pages, run:
 
 ```sh
 boxup index compact
 ```
 
-This is an offline, local operation: it does not contact Borg or change any
-backup archive or retention policy. It takes the profile's exclusive lock,
-creates a replacement beside the existing database, copies all indexed archives,
-file metadata and job history, and preserves ownership, mode and browse ACLs.
-Only a completed, synced replacement is published. Errors before publication or Ctrl-C retain the
-original and remove the temporary replacement. A power failure or SIGKILL can
-leave a `.boxup-index-compact-*` temporary file; inspect such a file only after
-confirming no compaction is running. The operation needs additional free space
-for the replacement and reports database file sizes, not physical Btrfs savings.
-For system profiles it uses the fixed privileged helper and may authenticate.
+Both are offline, local operations: they do not contact Borg or change any
+backup archive or retention policy. They take the profile's exclusive lock,
+create a replacement beside the existing database, copy all indexed archives,
+file metadata and job history, and preserve ownership, mode and browse ACLs.
+Only a completed, synced replacement is published. Errors before publication or
+Ctrl-C retain the original and remove the temporary replacement. A power
+failure or SIGKILL can leave a `.boxup-index-compact-*` temporary file, which
+the next conversion or compaction removes. A conversion needs free space for
+the replacement and takes about 10 µs per archive entry, so a large desktop
+index converts once in about a quarter of an hour; backups wait for it. Sizes
+are database file sizes, not physical Btrfs savings. For system profiles
+`boxup index compact` uses the fixed privileged helper and may authenticate.
 
 Restore work areas under `/var/lib/boxup-restore`, including old sibling target
 directories, and filesystem-local `.boxup-restore` directories are automatically
@@ -522,15 +529,16 @@ trusting SQLite. If a refresh is interrupted, the next run keeps archives that
 were indexed completely and retries only the archive that was in progress and
 any remaining archives.
 
-New indices share both paths and identical file metadata between snapshots,
-while retaining every indexed archive version. Existing v3/v4 indices remain
-readable and writable; `boxup index compact` explicitly upgrades and shrinks the
-local cache without contacting Borg. The command requires temporary disk space
-beside the original database and preserves the original on failure.
+Search matches file and folder names; a query containing `/` must also occur in
+the archive path, so `hypr/hyprland` finds `hyprland.lua` only below a `hypr`
+folder. Queries of three or more characters use the trigram index of the
+distinct names, shorter ones scan the names.
 
 `index.max_bytes` defaults to 2147483648 (2 GiB) and bounds file-index imports.
 A full index aborts the partial archive import, retains completed archives and
 reports an index error; increase the budget or compact the cache before retrying.
+With the current format the default budget covers several hundred million
+archive entries of a typical desktop.
 Existing larger indices are not automatically deleted or rewritten. SQLite journals,
 compaction work files, and small job/status bookkeeping need additional space;
 the import also checks for a 256 MiB free-space reserve between batches.

@@ -582,6 +582,15 @@ fn index_check(
         }
     };
     let status = &history.summary.status;
+    if status.schema_version > 0 && status.schema_version < crate::index::INDEX_SCHEMA_VERSION {
+        return check(
+            "index",
+            title,
+            Severity::Warn,
+            "The index uses an older storage format; the next index refresh converts it",
+            hint,
+        );
+    }
     if !status.is_complete() {
         return check(
             "index",
@@ -617,17 +626,12 @@ fn index_check(
         .as_ref()
         .and_then(|job| job.finished_at)
         .is_none_or(|finished| refreshed >= finished);
-    let upgrade = if status.schema_version < crate::index::INDEX_SCHEMA_VERSION {
-        "; a storage upgrade is available with 'boxup index compact'"
-    } else {
-        ""
-    };
     if includes_latest_backup || age <= chrono::Duration::hours(INDEX_FRESH_HOURS) {
         check(
             "index",
             title,
             Severity::Ok,
-            format!("Complete, refreshed {} ago{upgrade}", age_text(age)),
+            format!("Complete, refreshed {} ago", age_text(age)),
             None,
         )
     } else {

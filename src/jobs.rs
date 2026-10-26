@@ -205,7 +205,11 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         if !self.background_index_needed()? {
             return Ok(None);
         }
-        self.backend.preflight().await?;
+        // Converting an older index is local; do it even while the
+        // repository is unreachable.
+        if !self.index.needs_storage_upgrade()? {
+            self.backend.preflight().await?;
+        }
         self.refresh_index_locked().await.map(Some)
     }
 

@@ -943,33 +943,26 @@ mod tests {
     }
 
     fn cache_fixture(path: &Path) {
-        Index::open(path).unwrap();
-        let connection = rusqlite::Connection::open(path).unwrap();
+        let index = Index::open(path).unwrap();
         for (archive, day) in [("a-01", 1), ("a-02", 2), ("a-03", 3)] {
-            connection
-                .execute(
-                    "INSERT INTO archives(borg_id, name, start, complete) VALUES (?1, ?2, ?3, 1)",
-                    rusqlite::params![
-                        format!("{day:064x}"),
-                        archive,
-                        format!("2026-01-0{day}T00:00:00+00:00")
-                    ],
-                )
-                .unwrap();
-            let id = connection.last_insert_rowid();
-            for (name, size) in [("notes-1.txt", 1), ("notes-2.txt", 2), ("notes-3.txt", 3)] {
-                if archive == "a-02" && name == "notes-3.txt" {
-                    continue;
-                }
-                connection
-                    .execute(
-                        "INSERT INTO files(archive_id, path, parent, name, type, size, mtime)
-                         VALUES (?1, ?2, 'home/example', ?3, 'file', ?4, '2026-01-01T00:00:00+00:00')",
-                        rusqlite::params![id, format!("home/example/{name}"), name, size],
-                    )
-                    .unwrap();
-            }
+            let items: Vec<_> = [("notes-1.txt", 1), ("notes-2.txt", 2), ("notes-3.txt", 3)]
+                .into_iter()
+                .filter(|(name, _)| !(archive == "a-02" && *name == "notes-3.txt"))
+                .map(|(name, size)| {
+                    let mut item = crate::index::test_support::item(
+                        &format!("home/example/{name}"),
+                        FileType::File,
+                        size,
+                        1_767_225_600,
+                    );
+                    (item.mode, item.uid, item.gid, item.user, item.group) =
+                        (None, None, None, None, None);
+                    item
+                })
+                .collect();
+            crate::index::test_support::archive(&index, archive, day, &items);
         }
+        let connection = rusqlite::Connection::open(path).unwrap();
         connection
             .execute(
                 "UPDATE index_meta SET repository_id = ?1, repository_location = '/repo',

@@ -409,7 +409,8 @@ boxup versions /home/alice/.bashrc [--json]
 boxup ui browse SNAPSHOT home/alice/.config --compare
 ```
 
-`versions` collapses consecutive archives with an identical type, size, mtime,
+`search` matches file and folder names; a query containing `/` must also occur
+in the archive path. `versions` collapses consecutive archives with an identical type, size, mtime,
 mode and link target into one version and reports the first archive that no
 longer contains the path. `ui browse --compare` adds a metadata-only comparison
 with the live file below `$HOME` (`same`, `changed`, `missing`, `type_changed`,
@@ -648,15 +649,15 @@ interrupted refresh retains each completely imported archive as a restart point;
 the next refresh discards only a partial archive and continues with that archive
 and the remaining work.
 
-New local indexes share path strings, search data, and identical file metadata
-between archive versions. All indexed historical versions remain searchable.
-For an older index, `boxup index compact` converts the local cache without
-contacting the repository or deleting any backup. All currently indexed archive
-versions, file metadata, completion state and job history are retained. This
-explicit operation needs temporary space beside the index; regular writable
-opens retain the supported older format instead of triggering a large automatic
-migration. Compaction does not advance the refresh timestamp or make an incomplete cache
-complete. An older complete cache remains a historical view; current repository
+Local indexes store each entry name, path and distinct file metadata once with
+the spans of consecutive archives that hold them. All indexed historical
+versions remain searchable. The next index refresh converts an index of an
+older format, and `boxup index compact` does so on demand, without contacting
+the repository or deleting any backup. All currently indexed archive versions,
+file metadata, completion state and job history are retained. The conversion
+needs temporary space beside the index; backups and status calls never trigger
+it. Conversion and compaction do not advance the refresh timestamp or make an
+incomplete cache complete. An older complete cache remains a historical view; current repository
 validation still requires live access. The default 2 GiB import budget can be
 changed with `index.max_bytes`; journals and the replacement database require
 additional temporary space. `boxup status` shows database size and reusable pages.

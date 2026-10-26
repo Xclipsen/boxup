@@ -1071,7 +1071,9 @@ esac
     index.finish_job(job, true, None).unwrap();
     assert!(index.last_success("backup").unwrap().is_some());
     let connection = rusqlite::Connection::open(&config.index.path).unwrap();
-    assert_eq!(connection.query_row("SELECT count(*) FROM file_entries e LEFT JOIN archives a ON a.id=e.archive_id WHERE a.id IS NULL", [], |r| r.get::<_,u64>(0)).unwrap(), 0);
+    // Every span ends at an existing archive, and no version outlives its spans.
+    assert_eq!(connection.query_row("SELECT count(*) FROM spans s WHERE NOT EXISTS (SELECT 1 FROM archives a WHERE a.id=s.first_archive) OR NOT EXISTS (SELECT 1 FROM archives a WHERE a.id=s.last_archive)", [], |r| r.get::<_,u64>(0)).unwrap(), 0);
+    assert_eq!(connection.query_row("SELECT count(*) FROM versions v WHERE NOT EXISTS (SELECT 1 FROM spans s WHERE s.version_id=v.id)", [], |r| r.get::<_,u64>(0)).unwrap(), 0);
     drop(connection);
     // Reuse freed pages at the same byte budget without requiring a VACUUM.
     let smaller = r#"#!/bin/sh

@@ -1416,7 +1416,7 @@ fn print_status(status: StatusOutput, json: bool) -> Result<()> {
     if status.index.schema_version < boxup::index::INDEX_SCHEMA_VERSION
         && status.index.schema_version > 0
     {
-        println!("Index storage upgrade available: boxup index compact");
+        println!("Index storage: older format; the next index refresh converts it");
     }
     println!(
         "Index: {}{}",

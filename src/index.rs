@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::backend::Backend;
 use crate::domain::{
@@ -17,15 +17,22 @@ use crate::domain::{
 
 mod query;
 mod storage;
+#[cfg(test)]
+pub(crate) mod test_support;
+mod tree;
 
 pub use query::{
     MAX_PAGE_LIMIT, MAX_PAGE_OFFSET, MAX_QUERY_BYTES, PathVersion, SEARCH_COUNT_LIMIT, SearchPage,
 };
 pub use storage::CompactionStats;
 
-pub const INDEX_SCHEMA_VERSION: u32 = 5;
+pub const INDEX_SCHEMA_VERSION: u32 = 6;
 const LEGACY_SCHEMA_VERSION: u32 = 3;
+/// Older formats that the next refresh converts to `INDEX_SCHEMA_VERSION`.
+const CONVERTIBLE_SCHEMA_VERSIONS: [u32; 3] = [LEGACY_SCHEMA_VERSION, 4, 5];
 const INDEX_WRITE_BATCH_SIZE: usize = 1_000;
+/// Most results `boxup search` reads from the cache.
+const CLI_SEARCH_LIMIT: usize = 1_000;
 
 #[derive(Debug, Default)]
 pub struct IndexSummary {
@@ -128,6 +135,7 @@ impl Index {
     }
 
     pub async fn refresh<B: Backend + ?Sized>(&self, backend: &B) -> Result<RefreshStats> {
+        self.upgrade_storage().await?;
         let identity = backend.repository_identity().await?;
         validate_repository_identity(&identity)?;
         let (generation, rebuild) = self.mark_refresh_started(&identity)?;
@@ -171,19 +179,21 @@ impl Index {
                 ensure!(pages <= self.max_bytes / page_size,
                     "index size budget reached; run 'boxup index compact' or increase index.max_bytes");
                 connection.pragma_update(None, "max_page_count", self.max_bytes / page_size)?;
+                let mut importer = tree::Importer::new();
+                importer.begin_archive(&connection, archive_id)?;
                 let mut stream = backend.list_files(&snapshot.name, None).await?;
                 let mut batch = Vec::with_capacity(INDEX_WRITE_BATCH_SIZE);
                 let mut imported = 0;
                 while let Some(item) = stream.try_next().await? {
                     batch.push(item);
                     if batch.len() == INDEX_WRITE_BATCH_SIZE {
-                        Self::insert_batch(&mut connection, archive_id, &batch)?;
+                        Self::insert_batch(&mut connection, &mut importer, &batch)?;
                         imported += batch.len() as u64;
                         batch.clear();
                     }
                 }
                 if !batch.is_empty() {
-                    Self::insert_batch(&mut connection, archive_id, &batch)?;
+                    Self::insert_batch(&mut connection, &mut importer, &batch)?;
                     imported += batch.len() as u64;
                 }
                 Ok(imported)
@@ -307,27 +317,10 @@ impl Index {
     ) -> Result<(Vec<ArchiveItem>, usize)> {
         ensure!(page.start <= page.end, "invalid browse page");
         self.with_usable_cache(repository, max_age, |connection| {
-            let total: i64 = connection.query_row(
-                "SELECT count(*) FROM files f JOIN archives a ON a.id = f.archive_id
-                 WHERE a.name = ?1 AND f.parent = ?2",
-                params![snapshot, parent],
-                |row| row.get(0),
-            )?;
-            let mut statement = connection.prepare(
-                "SELECT f.path, f.type, f.size, f.mtime, f.mode, f.uid, f.gid,
-                        f.user_name, f.group_name, f.link_target, f.health
-                 FROM files f JOIN archives a ON a.id = f.archive_id
-                 WHERE a.name = ?1 AND f.parent = ?2
-                 ORDER BY f.type = 'directory' DESC, f.name LIMIT ?3 OFFSET ?4",
-            )?;
-            let rows = statement.query_map(
-                params![snapshot, parent, page.end - page.start, page.start],
-                item_from_row,
-            )?;
-            Ok((
-                rows.collect::<rusqlite::Result<Vec<_>>>()?,
-                usize::try_from(total).context("invalid directory entry count")?,
-            ))
+            match tree::archive_id(connection, snapshot, false)? {
+                Some(archive) => tree::directory(connection, archive, parent, Some(page)),
+                None => Ok((Vec::new(), 0)),
+            }
         })
     }
 
@@ -381,51 +374,31 @@ impl Index {
         &self,
         snapshot: &str,
         prefix: Option<&str>,
-        mut visit: impl FnMut(ArchiveItem) -> Result<()>,
+        visit: impl FnMut(ArchiveItem) -> Result<()>,
     ) -> Result<()> {
         let connection = self.connect()?;
-        let mut statement = connection.prepare(
-            "SELECT f.path, f.type, f.size, f.mtime, f.mode, f.uid, f.gid,
-                    f.user_name, f.group_name, f.link_target, f.health
-             FROM files f JOIN archives a ON a.id = f.archive_id
-             WHERE a.name = ?1 AND (?2 IS NULL OR f.path = ?2 OR f.path LIKE ?3 ESCAPE '\\')
-             ORDER BY f.path",
-        )?;
-        let escaped = prefix.map(|value| format!("{}/%", escape_like(value.trim_end_matches('/'))));
-        let rows = statement.query_map(params![snapshot, prefix, escaped], item_from_row)?;
-        for row in rows {
-            visit(row?)?;
+        match tree::archive_id(&connection, snapshot, false)? {
+            Some(archive) => tree::visit(&connection, archive, prefix, visit),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub fn directory_entries(&self, snapshot: &str, parent: &str) -> Result<Vec<ArchiveItem>> {
         let connection = self.connect()?;
-        let mut statement = connection.prepare(
-            "SELECT f.path, f.type, f.size, f.mtime, f.mode, f.uid, f.gid,
-                    f.user_name, f.group_name, f.link_target, f.health
-             FROM files f JOIN archives a ON a.id = f.archive_id
-             WHERE a.name = ?1 AND f.parent = ?2 ORDER BY f.type = 'directory' DESC, f.name",
-        )?;
-        let rows = statement.query_map(params![snapshot, parent], item_from_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        match tree::archive_id(&connection, snapshot, false)? {
+            Some(archive) => Ok(tree::directory(&connection, archive, parent, None)?.0),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub fn search(&self, query: &str, all_snapshots: bool) -> Result<Vec<SearchResult>> {
         let query = query.trim();
         ensure!(!query.is_empty(), "search query cannot be empty");
         let connection = self.connect()?;
-        let latest: Option<String> = if all_snapshots {
+        let latest = if all_snapshots {
             None
         } else {
-            connection
-                .query_row(
-                    "SELECT name FROM archives ORDER BY start DESC LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?
+            newest_archive(&connection)?
         };
         self.search_in_snapshot(query, latest.as_deref())
     }
@@ -438,36 +411,15 @@ impl Index {
 
     fn search_in_snapshot(&self, query: &str, snapshot: Option<&str>) -> Result<Vec<SearchResult>> {
         let connection = self.connect()?;
-        if query.chars().count() >= 3 {
-            let fts_query = format!("\"{}\"", query.replace('"', "\"\""));
-            let key = if storage::is_compact(&connection)? {
-                "path_id"
-            } else {
-                "id"
-            };
-            let mut statement = connection.prepare(&format!(
-                "SELECT a.name, f.path, f.type, f.size, f.mtime
-                 FROM files_fts
-                 JOIN files f ON f.{key} = files_fts.rowid
-                 JOIN archives a ON a.id = f.archive_id
-                 WHERE files_fts MATCH ?1 AND (?2 IS NULL OR a.name = ?2)
-                 ORDER BY a.start DESC, f.path LIMIT 1000",
-            ))?;
-            let rows = statement.query_map(params![fts_query, snapshot], search_from_row)?;
-            return rows
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(Into::into);
-        }
-        let like = format!("%{}%", escape_like(query));
-        let mut statement = connection.prepare(
-            "SELECT a.name, f.path, f.type, f.size, f.mtime
-             FROM files f JOIN archives a ON a.id = f.archive_id
-             WHERE f.path LIKE ?1 ESCAPE '\\' AND (?2 IS NULL OR a.name = ?2)
-             ORDER BY a.start DESC, f.path LIMIT 1000",
-        )?;
-        let rows = statement.query_map(params![like, snapshot], search_from_row)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let archives = search_archives(&connection, snapshot)?;
+        Ok(tree::search(
+            &connection,
+            query,
+            &archives,
+            0..CLI_SEARCH_LIMIT,
+            CLI_SEARCH_LIMIT,
+        )?
+        .0)
     }
 
     pub fn start_job(&self, kind: &str) -> Result<i64> {
@@ -642,7 +594,7 @@ impl Index {
 
     fn insert_batch(
         connection: &mut Connection,
-        archive_id: i64,
+        importer: &mut tree::Importer,
         items: &[ArchiveItem],
     ) -> Result<()> {
         if let Some(parent) = connection.path().and_then(|p| Path::new(p).parent()) {
@@ -656,9 +608,7 @@ impl Index {
             );
         }
         let transaction = connection.transaction()?;
-        for item in items {
-            insert_item(&transaction, archive_id, item)?;
-        }
+        importer.insert(&transaction, items)?;
         transaction.commit()?;
         Ok(())
     }
@@ -688,39 +638,73 @@ impl Index {
     }
 
     fn remove_archive(&self, name: &str) -> Result<()> {
-        loop {
-            let connection = self.connect()?;
-            let table = storage::entry_table(&connection)?;
-            let removed = connection.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE id IN (
-                    SELECT f.id FROM {table} f
-                    JOIN archives a ON a.id = f.archive_id
-                    WHERE a.name = ?1 LIMIT ?2
-                 )"
-                ),
-                params![name, INDEX_WRITE_BATCH_SIZE as u64],
-            )?;
-            if removed < INDEX_WRITE_BATCH_SIZE {
-                connection.execute("DELETE FROM archives WHERE name = ?1", [name])?;
-                return Ok(());
-            }
+        let mut connection = self.connect()?;
+        match tree::archive_id(&connection, name, false)? {
+            Some(archive) => tree::remove_archive(&mut connection, archive),
+            None => Ok(()),
         }
     }
 
     fn clear_archives(&self) -> Result<()> {
-        loop {
-            let connection = self.connect()?;
-            let table = storage::entry_table(&connection)?;
-            let removed = connection.execute(
-                &format!("DELETE FROM {table} WHERE id IN (SELECT id FROM {table} LIMIT ?1)"),
-                [INDEX_WRITE_BATCH_SIZE as u64],
-            )?;
-            if removed < INDEX_WRITE_BATCH_SIZE {
-                connection.execute("DELETE FROM archives", [])?;
-                return Ok(());
+        tree::clear(&mut self.connect()?)
+    }
+
+    /// Whether the next refresh converts an older storage format.
+    pub fn needs_storage_upgrade(&self) -> Result<bool> {
+        let version: u32 = self
+            .connect()?
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok(CONVERTIBLE_SCHEMA_VERSIONS.contains(&version))
+    }
+
+    /// Convert an older storage format before refreshing. The caller holds
+    /// the profile's exclusive lock; the original stays in place until the
+    /// conversion is complete, and dropping the refresh cancels it. When the
+    /// conversion fails, an empty index in the current format replaces the
+    /// cache, so the refresh rebuilds it from the repository instead of
+    /// failing again on every run.
+    async fn upgrade_storage(&self) -> Result<()> {
+        if !self.needs_storage_upgrade()? {
+            return Ok(());
+        }
+        tracing::info!("Converting the browse index to the deduplicated storage format");
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+        let path = self.path.clone();
+        let worker_cancel = cancelled.clone();
+        let converted =
+            tokio::task::spawn_blocking(move || Self::compact_with_cancel(&path, &worker_cancel))
+                .await
+                .context("index conversion worker failed")?;
+        match converted {
+            Ok(stats) => {
+                tracing::info!(
+                    before_bytes = stats.before_bytes,
+                    after_bytes = stats.after_bytes,
+                    "Converted the browse index"
+                );
+                Ok(())
+            }
+            Err(error) if cancelled.load(std::sync::atomic::Ordering::Relaxed) => Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    "Converting the browse index failed; rebuilding it from the repository: {error:#}"
+                );
+                let path = self.path.clone();
+                tokio::task::spawn_blocking(move || Self::replace_with_empty(&path))
+                    .await
+                    .context("index reset worker failed")?
             }
         }
+    }
+}
+
+/// Stops a blocking index conversion when its future is dropped.
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -750,11 +734,12 @@ impl IndexStatus {
     }
 
     pub fn is_complete(&self) -> bool {
+        self.schema_version == INDEX_SCHEMA_VERSION && self.has_complete_metadata()
+    }
+
+    /// Completeness apart from the storage format, which a conversion keeps.
+    fn has_complete_metadata(&self) -> bool {
         self.complete
-            && matches!(
-                self.schema_version,
-                LEGACY_SCHEMA_VERSION | 4 | INDEX_SCHEMA_VERSION
-            )
             && self.refresh_generation > 0
             && self.refreshed_at.is_some()
             && self
@@ -949,7 +934,7 @@ fn initialize(connection: &Connection) -> Result<()> {
         version <= INDEX_SCHEMA_VERSION,
         "index schema version {version} is newer than supported version {INDEX_SCHEMA_VERSION}"
     );
-    if matches!(version, LEGACY_SCHEMA_VERSION | 4 | INDEX_SCHEMA_VERSION) {
+    if version == INDEX_SCHEMA_VERSION || CONVERTIBLE_SCHEMA_VERSIONS.contains(&version) {
         return Ok(());
     }
     let tables: i64 = connection.query_row(
@@ -958,10 +943,10 @@ fn initialize(connection: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     if tables == 0 {
-        storage::initialize_compact(connection)
+        tree::initialize(connection)
     } else {
         // Never rewrite a potentially huge cache during a backup or status call.
-        // Existing databases remain usable until the explicit offline compact command.
+        // The next index refresh converts the migrated legacy schema.
         initialize_legacy(connection)
     }
 }
@@ -1146,6 +1131,37 @@ fn archive_ids(connection: &Connection) -> Result<HashMap<String, String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Name of the newest complete archive; ties go to the last name.
+fn newest_archive(connection: &Connection) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT name FROM archives WHERE complete = 1 ORDER BY start DESC, name DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+/// Complete archives to search, newest first: one named archive, or all.
+fn search_archives(
+    connection: &Connection,
+    snapshot: Option<&str>,
+) -> Result<Vec<tree::SearchArchive>> {
+    let mut statement = connection.prepare(
+        "SELECT id, name FROM archives WHERE complete = 1 AND (?1 IS NULL OR name = ?1)
+         ORDER BY start DESC, name",
+    )?;
+    let rows = statement.query_map([snapshot], |row| {
+        Ok(tree::SearchArchive {
+            id: row.get(0)?,
+            name: row.get(1)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
 fn insert_archive(connection: &Connection, snapshot: &Snapshot) -> Result<i64> {
     connection.execute(
         "INSERT INTO archives(borg_id, name, start, end, hostname, username)
@@ -1160,51 +1176,6 @@ fn insert_archive(connection: &Connection, snapshot: &Snapshot) -> Result<i64> {
         ],
     )?;
     Ok(connection.last_insert_rowid())
-}
-
-fn insert_item(transaction: &Transaction<'_>, archive_id: i64, item: &ArchiveItem) -> Result<()> {
-    let (parent, name) = split_parent(&item.path);
-    transaction
-        .prepare_cached(
-            "INSERT INTO files(
-            archive_id, path, parent, name, type, size, mtime, mode, uid, gid,
-            user_name, group_name, link_target, health
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        )?
-        .execute(params![
-            archive_id,
-            item.path,
-            parent,
-            name,
-            file_type_name(item.kind),
-            i64::try_from(item.size).unwrap_or(i64::MAX),
-            item.mtime.map(|value| value.to_rfc3339()),
-            item.mode,
-            item.uid,
-            item.gid,
-            item.user,
-            item.group,
-            item.link_target,
-            item.health
-        ])?;
-    Ok(())
-}
-
-fn split_parent(path: &str) -> (&str, &str) {
-    path.rsplit_once('/').unwrap_or(("", path))
-}
-
-fn file_type_name(kind: FileType) -> &'static str {
-    match kind {
-        FileType::File => "file",
-        FileType::Directory => "directory",
-        FileType::Symlink => "symlink",
-        FileType::Fifo => "fifo",
-        FileType::BlockDevice => "block_device",
-        FileType::CharDevice => "char_device",
-        FileType::Socket => "socket",
-        FileType::Other => "other",
-    }
 }
 
 fn parse_file_type(value: &str) -> FileType {
@@ -1253,42 +1224,6 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         archive_name: row.get(12)?,
         archive_id: row.get(13)?,
         stats_recorded: row.get::<_, i64>(14)? == 1,
-    })
-}
-
-fn item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveItem> {
-    let kind: String = row.get(1)?;
-    let size: i64 = row.get(2)?;
-    Ok(ArchiveItem {
-        path: row.get(0)?,
-        kind: parse_file_type(&kind),
-        size: size.max(0) as u64,
-        mtime: row
-            .get::<_, Option<String>>(3)?
-            .map(|value| parse_time(value, 3))
-            .transpose()?,
-        mode: row.get(4)?,
-        uid: row.get(5)?,
-        gid: row.get(6)?,
-        user: row.get(7)?,
-        group: row.get(8)?,
-        link_target: row.get(9)?,
-        health: row.get(10)?,
-    })
-}
-
-fn search_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchResult> {
-    let kind: String = row.get(2)?;
-    let size: i64 = row.get(3)?;
-    Ok(SearchResult {
-        snapshot: row.get(0)?,
-        path: row.get(1)?,
-        kind: parse_file_type(&kind),
-        size: size.max(0) as u64,
-        mtime: row
-            .get::<_, Option<String>>(4)?
-            .map(|value| parse_time(value, 4))
-            .transpose()?,
     })
 }
 
@@ -1374,12 +1309,6 @@ mod tests {
     }
 
     #[test]
-    fn parent_split_is_archive_relative() {
-        assert_eq!(split_parent("etc/hosts"), ("etc", "hosts"));
-        assert_eq!(split_parent("etc"), ("", "etc"));
-    }
-
-    #[test]
     fn creates_fts_schema() {
         let temp = tempfile::tempdir().unwrap();
         let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
@@ -1444,22 +1373,10 @@ mod tests {
                 params!["a".repeat(64), utc_now().to_rfc3339()],
             )
             .unwrap();
-        connection
-            .execute(
-                "INSERT INTO archives(borg_id, name, start, complete) VALUES (?1, 'test', ?2, 1)",
-                params!["b".repeat(64), utc_now().to_rfc3339()],
-            )
-            .unwrap();
-        let archive = connection.last_insert_rowid();
-        for i in 0..501 {
-            connection
-                .execute(
-                    "INSERT INTO files(archive_id, path, parent, name, type, size)
-                 VALUES (?1, ?2, 'dir', ?3, 'file', 1)",
-                    params![archive, format!("dir/file-{i:03}"), format!("file-{i:03}")],
-                )
-                .unwrap();
-        }
+        let items: Vec<_> = (0..501)
+            .map(|i| test_support::item(&format!("dir/file-{i:03}"), FileType::File, 1, 0))
+            .collect();
+        test_support::archive(&index, "test", 0, &items);
         let age = Duration::from_secs(60);
         let (entries, total) = index
             .cached_directory_page("/repo", age, "test", "dir", 400..600)
@@ -1716,69 +1633,24 @@ mod tests {
     fn snapshot_search_filters_before_applying_result_limit() {
         let temp = tempfile::tempdir().unwrap();
         let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
-        let mut connection = index.connect().unwrap();
-        let transaction = connection.transaction().unwrap();
-        let active = Snapshot {
-            id: "a".repeat(64),
-            name: "active".into(),
-            start: DateTime::UNIX_EPOCH,
-            end: None,
-            hostname: None,
-            username: None,
-        };
-        let other = Snapshot {
-            id: "b".repeat(64),
-            name: "newer".into(),
-            start: DateTime::UNIX_EPOCH + chrono::Duration::days(1),
-            end: None,
-            hostname: None,
-            username: None,
-        };
-        let active_id = insert_archive(&transaction, &active).unwrap();
-        let other_id = insert_archive(&transaction, &other).unwrap();
-        insert_item(
-            &transaction,
-            active_id,
-            &ArchiveItem {
-                path: "wanted/needle".into(),
-                kind: FileType::File,
-                size: 1,
-                mtime: None,
-                mode: None,
-                uid: None,
-                gid: None,
-                user: None,
-                group: None,
-                link_target: None,
-                health: None,
-            },
-        )
-        .unwrap();
-        for position in 0..1000 {
-            insert_item(
-                &transaction,
-                other_id,
-                &ArchiveItem {
-                    path: format!("other/needle-{position:04}"),
-                    kind: FileType::File,
-                    size: 1,
-                    mtime: None,
-                    mode: None,
-                    uid: None,
-                    gid: None,
-                    user: None,
-                    group: None,
-                    link_target: None,
-                    health: None,
-                },
-            )
-            .unwrap();
-        }
-        transaction.commit().unwrap();
+        test_support::archive(
+            &index,
+            "active",
+            0,
+            &[test_support::item("wanted/needle", FileType::File, 1, 0)],
+        );
+        let others: Vec<_> = (0..1000)
+            .map(|position| {
+                test_support::item(&format!("other/needle-{position:04}"), FileType::File, 1, 0)
+            })
+            .collect();
+        test_support::archive(&index, "newer", 1, &others);
 
         let results = index.search_snapshot("needle", "active").unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].snapshot, "active");
         assert_eq!(results[0].path, "wanted/needle");
+        assert_eq!(index.search("needle", false).unwrap().len(), 1000);
+        assert_eq!(index.search("needle", true).unwrap().len(), 1000);
     }
 }

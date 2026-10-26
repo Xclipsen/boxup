@@ -8,129 +8,37 @@ use std::sync::{
 };
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, params_from_iter, types::Value};
+use rusqlite::{Connection, params, params_from_iter, types::Value};
 
-use super::{INDEX_SCHEMA_VERSION, Index, LEGACY_SCHEMA_VERSION};
+use super::{
+    CONVERTIBLE_SCHEMA_VERSIONS, INDEX_SCHEMA_VERSION, Index, insert_archive, parse_datetime,
+    parse_file_type, tree,
+};
+use crate::domain::{ArchiveItem, Snapshot};
 
 const RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Name prefix of a replacement database while it is written, followed by
+/// the index file name.
+const REPLACEMENT_PREFIX: &str = ".boxup-index-compact-";
+const JOB_COLUMNS: &str = "id,kind,state,started_at,finished_at,message,phase,updated_at,files,original_bytes,compressed_bytes,deduplicated_bytes,archive_name,archive_id,stats_recorded";
+const META_COLUMNS: &str = "singleton,schema_version,repository_id,repository_location,refresh_generation,refreshed_at,complete";
+/// Entries per transaction while converting an older format.
+const CONVERSION_BATCH_SIZE: usize = 5_000;
 
 #[derive(Debug, serde::Serialize)]
 pub struct CompactionStats {
     pub before_bytes: u64,
     pub after_bytes: u64,
+    /// Archive entries written; one per path and archive.
     pub entries: u64,
     pub unique_paths: u64,
 }
 
-pub(super) fn is_compact(connection: &Connection) -> Result<bool> {
-    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    Ok(matches!(version, 4 | INDEX_SCHEMA_VERSION))
-}
-
-pub(super) fn entry_table(connection: &Connection) -> Result<&'static str> {
-    Ok(if is_compact(connection)? {
-        "file_entries"
-    } else {
-        "files"
-    })
-}
-
-pub(super) fn initialize_compact(connection: &Connection) -> Result<()> {
-    // Reuse the job/archive migrations only for this new, empty database.
-    super::initialize_legacy(connection)?;
-    let transaction = connection.unchecked_transaction()?;
-    transaction.execute_batch(
-        "DROP TRIGGER files_ai;
-         DROP TRIGGER files_ad;
-         DROP TRIGGER files_au;
-         DROP TABLE files_fts;
-         DROP TABLE files;
-         CREATE TABLE file_paths (
-             id INTEGER PRIMARY KEY,
-             path TEXT NOT NULL UNIQUE,
-             parent TEXT NOT NULL,
-             name TEXT NOT NULL
-         );
-         CREATE INDEX file_paths_parent ON file_paths(parent, name);
-         CREATE TABLE file_versions (
-             id INTEGER PRIMARY KEY,
-             path_id INTEGER NOT NULL REFERENCES file_paths(id),
-             type TEXT NOT NULL,
-             size INTEGER NOT NULL,
-             mtime TEXT, mode TEXT, uid INTEGER, gid INTEGER,
-             user_name TEXT, group_name TEXT, link_target TEXT, health TEXT
-         );
-         CREATE UNIQUE INDEX file_versions_value ON file_versions(
-             path_id,type,size,ifnull(mtime,0),ifnull(mode,0),
-             ifnull(uid,''),ifnull(gid,''),ifnull(user_name,0),
-             ifnull(group_name,0),ifnull(link_target,0),ifnull(health,0)
-         );
-         CREATE TABLE file_entries (
-             id INTEGER PRIMARY KEY,
-             archive_id INTEGER NOT NULL REFERENCES archives(id) ON DELETE CASCADE,
-             path_id INTEGER NOT NULL REFERENCES file_paths(id),
-             version_id INTEGER NOT NULL REFERENCES file_versions(id),
-             UNIQUE(archive_id, path_id)
-         );
-         CREATE INDEX file_entries_path ON file_entries(path_id, archive_id);
-         CREATE INDEX file_entries_version ON file_entries(version_id);
-         CREATE VIEW files AS
-             SELECT f.id, f.archive_id, p.path, p.parent, p.name, v.type, v.size,
-                    v.mtime, v.mode, v.uid, v.gid, v.user_name, v.group_name,
-                    v.link_target, v.health, f.path_id
-             FROM file_entries f JOIN file_paths p ON p.id = f.path_id
-             JOIN file_versions v ON v.id = f.version_id;
-         CREATE VIRTUAL TABLE files_fts USING fts5(
-             path, content='file_paths', content_rowid='id', tokenize='trigram'
-         );
-         CREATE TRIGGER file_paths_ai AFTER INSERT ON file_paths BEGIN
-             INSERT INTO files_fts(rowid,path) VALUES(new.id,new.path);
-         END;
-         CREATE TRIGGER file_paths_ad AFTER DELETE ON file_paths BEGIN
-             INSERT INTO files_fts(files_fts,rowid,path) VALUES('delete',old.id,old.path);
-         END;
-         CREATE TRIGGER files_insert INSTEAD OF INSERT ON files BEGIN
-             INSERT INTO file_paths(path,parent,name) VALUES(new.path,new.parent,new.name)
-                 ON CONFLICT(path) DO NOTHING;
-             INSERT INTO file_versions(path_id,type,size,mtime,mode,uid,gid,
-                                       user_name,group_name,link_target,health)
-                 VALUES((SELECT id FROM file_paths WHERE path=new.path),
-                        new.type,new.size,new.mtime,new.mode,new.uid,new.gid,
-                        new.user_name,new.group_name,new.link_target,new.health)
-                 ON CONFLICT DO NOTHING;
-             INSERT INTO file_entries(archive_id,path_id,version_id)
-                 SELECT new.archive_id,v.path_id,v.id FROM file_versions v
-                 WHERE v.path_id=(SELECT id FROM file_paths WHERE path=new.path)
-                   AND v.type=new.type AND v.size=new.size
-                   AND ifnull(v.mtime,0)=ifnull(new.mtime,0)
-                   AND ifnull(v.mode,0)=ifnull(new.mode,0)
-                   AND ifnull(v.uid,'')=ifnull(new.uid,'')
-                   AND ifnull(v.gid,'')=ifnull(new.gid,'')
-                   AND ifnull(v.user_name,0)=ifnull(new.user_name,0)
-                   AND ifnull(v.group_name,0)=ifnull(new.group_name,0)
-                   AND ifnull(v.link_target,0)=ifnull(new.link_target,0)
-                   AND ifnull(v.health,0)=ifnull(new.health,0);
-         END;
-         CREATE TRIGGER file_entries_ad AFTER DELETE ON file_entries BEGIN
-             DELETE FROM file_versions WHERE id=old.version_id
-                 AND NOT EXISTS(SELECT 1 FROM file_entries WHERE version_id=old.version_id);
-             DELETE FROM file_paths WHERE id=old.path_id
-                 AND NOT EXISTS(SELECT 1 FROM file_entries WHERE path_id=old.path_id);
-         END;",
-    )?;
-    transaction.execute(
-        "UPDATE index_meta SET schema_version=?1",
-        [INDEX_SCHEMA_VERSION],
-    )?;
-    transaction.pragma_update(None, "user_version", INDEX_SCHEMA_VERSION)?;
-    transaction.commit()?;
-    Ok(())
-}
-
 impl Index {
-    /// Rebuild only the local cache, without Borg or network access.
-    /// The caller must hold the profile's exclusive LocalLock throughout.
-    /// The old file remains in place until the replacement is complete and synced.
+    /// Rebuild only the local cache, without Borg or network access, in the
+    /// current storage format. The caller must hold the profile's exclusive
+    /// LocalLock throughout. The old file remains in place until the
+    /// replacement is complete and synced.
     pub fn compact(path: &Path) -> Result<CompactionStats> {
         Self::compact_with_cancel(path, &AtomicBool::new(false))
     }
@@ -153,7 +61,10 @@ impl Index {
         worker.await.context("index compaction worker failed")?
     }
 
-    fn compact_with_cancel(path: &Path, cancelled: &AtomicBool) -> Result<CompactionStats> {
+    pub(super) fn compact_with_cancel(
+        path: &Path,
+        cancelled: &AtomicBool,
+    ) -> Result<CompactionStats> {
         ensure!(
             !cancelled.load(Ordering::Relaxed),
             "index compaction cancelled; original retained"
@@ -172,71 +83,40 @@ impl Index {
             before.nlink() == 1,
             "refusing to replace a hard-linked index"
         );
+        let prefix = replacement_prefix(path)?;
+        remove_stale_replacements(parent, &prefix)?;
         check_space(parent)?;
         let source_index = Index::open_read_only(path)?;
         let mut source = source_index.connect()?;
         let version: u32 = source.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
-            matches!(version, LEGACY_SCHEMA_VERSION | 4 | INDEX_SCHEMA_VERSION),
+            version == INDEX_SCHEMA_VERSION || CONVERTIBLE_SCHEMA_VERSIONS.contains(&version),
             "run an index refresh to upgrade this legacy schema before compacting"
         );
-        source.pragma_update(None, "cache_size", -8192)?;
-        let snapshot = source.transaction()?;
-        let was_complete = super::read_status(&snapshot)?.is_complete();
+        source.pragma_update(None, "cache_size", -65536)?;
         let temporary = tempfile::Builder::new()
-            .prefix(".boxup-index-compact-")
+            .prefix(&prefix)
             .tempfile_in(parent)?;
-        let replacement = Index::open(temporary.path())?;
-        let mut destination = replacement.connect()?;
-        destination.pragma_update(None, "cache_size", -8192)?;
-
-        copy_rows(
-            &snapshot,
-            &mut destination,
-            parent,
-            cancelled,
-            "archives",
-            "id,borg_id,name,start,end,hostname,username,complete",
-            "",
-        )?;
-        copy_rows(
-            &snapshot,
-            &mut destination,
-            parent,
-            cancelled,
-            "jobs",
-            "id,kind,state,started_at,finished_at,message,phase,updated_at,files,original_bytes,compressed_bytes,deduplicated_bytes,archive_name,archive_id,stats_recorded",
-            "",
-        )?;
-        let entries = copy_rows(
-            &snapshot,
-            &mut destination,
-            parent,
-            cancelled,
-            "files",
-            "archive_id,path,parent,name,type,size,mtime,mode,uid,gid,user_name,group_name,link_target,health",
-            " ORDER BY id",
-        )?;
-        destination.execute("DELETE FROM index_meta", [])?;
-        copy_rows(
-            &snapshot,
-            &mut destination,
-            parent,
-            cancelled,
-            "index_meta",
-            "singleton,schema_version,repository_id,repository_location,refresh_generation,refreshed_at,complete",
-            "",
-        )?;
-        destination.execute(
-            "UPDATE index_meta SET schema_version=?1, complete=?2",
-            rusqlite::params![INDEX_SCHEMA_VERSION, was_complete],
-        )?;
-        let unique_paths: u64 =
-            destination.query_row("SELECT count(*) FROM file_paths", [], |row| row.get(0))?;
-        destination.execute_batch("PRAGMA analysis_limit=1000; ANALYZE;")?;
-        drop(destination);
-        snapshot.commit()?;
+        if version == INDEX_SCHEMA_VERSION {
+            // VACUUM INTO writes a consistent snapshot of its own.
+            source.execute(
+                "VACUUM INTO ?1",
+                [temporary
+                    .path()
+                    .to_str()
+                    .context("index path is not UTF-8")?],
+            )?;
+        } else {
+            convert(&mut source, temporary.path(), parent, cancelled)?;
+        }
         drop(source);
+        let (entries, unique_paths) = {
+            let replacement = Index::open_read_only(temporary.path())?.connect()?;
+            (
+                count_entries(&replacement)?,
+                replacement.query_row("SELECT count(*) FROM paths", [], |row| row.get(0))?,
+            )
+        };
 
         copy_access_attributes(&original, temporary.as_file())?;
         temporary.as_file().sync_all()?;
@@ -269,6 +149,276 @@ impl Index {
             unique_paths,
         })
     }
+}
+
+impl Index {
+    /// Replace the cache with an empty index in the current format, marked
+    /// incomplete, so the next refresh rebuilds it from the repository. Job
+    /// history and refresh metadata are kept when the old cache still reads.
+    /// The caller holds the profile's exclusive lock.
+    pub(super) fn replace_with_empty(path: &Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let original = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let metadata = original.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.nlink() == 1,
+            "index must be a regular file without hard links"
+        );
+        let prefix = replacement_prefix(path)?;
+        remove_stale_replacements(parent, &prefix)?;
+        let temporary = tempfile::Builder::new()
+            .prefix(&prefix)
+            .tempfile_in(parent)?;
+        {
+            let replacement = Index::open(temporary.path())?;
+            let mut destination = replacement.connect()?;
+            if let Err(error) = keep_history(path, &mut destination, parent) {
+                tracing::warn!(
+                    "the old browse index could not be read; starting without its job history: {error:#}"
+                );
+                destination.execute_batch(
+                    "DELETE FROM jobs;
+                     DELETE FROM index_meta;
+                     INSERT INTO index_meta(
+                         singleton, schema_version, repository_id, repository_location,
+                         refresh_generation, refreshed_at, complete
+                     ) VALUES (1, 0, NULL, NULL, 0, NULL, 0);",
+                )?;
+            }
+            destination.execute(
+                "UPDATE index_meta SET schema_version = ?1, complete = 0",
+                [INDEX_SCHEMA_VERSION],
+            )?;
+        }
+        copy_access_attributes(&original, temporary.as_file())?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist(path)
+            .context("failed to publish the new index; original retained")?;
+        File::open(parent)?
+            .sync_all()
+            .context("new index published, but directory sync failed")?;
+        Ok(())
+    }
+}
+
+/// Copy the job history and refresh metadata of the cache at `path`.
+fn keep_history(path: &Path, destination: &mut Connection, parent: &Path) -> Result<()> {
+    let source = Index::open_read_only(path)?.connect()?;
+    let never = AtomicBool::new(false);
+    copy_rows(
+        &source,
+        destination,
+        parent,
+        &never,
+        "jobs",
+        JOB_COLUMNS,
+        "",
+    )?;
+    destination.execute("DELETE FROM index_meta", [])?;
+    copy_rows(
+        &source,
+        destination,
+        parent,
+        &never,
+        "index_meta",
+        META_COLUMNS,
+        "",
+    )?;
+    Ok(())
+}
+
+fn replacement_prefix(path: &Path) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("index file name is not UTF-8")?;
+    Ok(format!("{REPLACEMENT_PREFIX}{name}-"))
+}
+
+/// Delete replacements of this index that a killed compaction left behind.
+/// Callers hold the profile's exclusive lock, so none of them is still being
+/// written.
+fn remove_stale_replacements(parent: &Path, prefix: &str) -> Result<()> {
+    let owner = nix::unistd::geteuid().as_raw();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with(prefix) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.is_file() && metadata.uid() == owner {
+            fs::remove_file(entry.path()).with_context(|| {
+                format!(
+                    "failed to remove stale index replacement {}",
+                    entry.path().display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Archive entries of a current index: each span holds one entry per archive
+/// in its range.
+fn count_entries(connection: &Connection) -> Result<u64> {
+    let archives = connection
+        .prepare("SELECT id FROM archives ORDER BY id")?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut statement = connection.prepare("SELECT first_archive, last_archive FROM spans")?;
+    let mut rows = statement.query([])?;
+    let mut entries = 0;
+    while let Some(row) = rows.next()? {
+        let (first, last): (i64, i64) = (row.get(0)?, row.get(1)?);
+        let from = archives.partition_point(|id| *id < first);
+        let to = archives.partition_point(|id| *id <= last);
+        entries += to.saturating_sub(from) as u64;
+    }
+    Ok(entries)
+}
+
+/// Copy an index of an older format into a new current one at `target`.
+/// Complete archives are imported oldest first, so unchanged entries of
+/// consecutive archives share one span.
+fn convert(
+    source: &mut Connection,
+    target: &Path,
+    parent: &Path,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    let snapshot = source.transaction()?;
+    let status = super::read_status(&snapshot)?;
+    let was_complete = status.has_complete_metadata()
+        && CONVERTIBLE_SCHEMA_VERSIONS.contains(&status.schema_version);
+    let replacement = Index::open(target)?;
+    let mut destination = replacement.connect()?;
+    // A failed conversion discards the file, and a finished one is synced
+    // before publication, so the replacement needs no journal.
+    destination.pragma_update(None, "journal_mode", "OFF")?;
+    destination.pragma_update(None, "synchronous", "OFF")?;
+    destination.pragma_update(None, "cache_size", -65536)?;
+
+    copy_rows(
+        &snapshot,
+        &mut destination,
+        parent,
+        cancelled,
+        "jobs",
+        JOB_COLUMNS,
+        "",
+    )?;
+    destination.execute("DELETE FROM index_meta", [])?;
+    copy_rows(
+        &snapshot,
+        &mut destination,
+        parent,
+        cancelled,
+        "index_meta",
+        META_COLUMNS,
+        "",
+    )?;
+    destination.execute(
+        "UPDATE index_meta SET schema_version = ?1, complete = ?2",
+        params![INDEX_SCHEMA_VERSION, was_complete],
+    )?;
+
+    let archives = {
+        let mut statement = snapshot.prepare(
+            "SELECT id, borg_id, name, start, end, hostname, username FROM archives
+             WHERE complete = 1 ORDER BY start, id",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut importer = tree::Importer::new();
+    let mut entries = 0;
+    let mut statement = snapshot.prepare(
+        "SELECT path, type, size, mtime, mode, uid, gid, user_name, group_name, link_target, health
+         FROM files WHERE archive_id = ?1",
+    )?;
+    for (old_id, borg_id, name, start, end, hostname, username) in archives {
+        let archive = insert_archive(
+            &destination,
+            &Snapshot {
+                id: borg_id,
+                name,
+                start: parse_datetime(&start)?,
+                end: end.as_deref().map(parse_datetime).transpose()?,
+                hostname,
+                username,
+            },
+        )?;
+        importer.begin_archive(&destination, archive)?;
+        let mut rows = statement.query([old_id])?;
+        let mut batch = Vec::with_capacity(CONVERSION_BATCH_SIZE);
+        loop {
+            let row = rows.next()?;
+            if let Some(row) = row {
+                let kind: String = row.get(1)?;
+                let size: i64 = row.get(2)?;
+                batch.push(ArchiveItem {
+                    path: row.get(0)?,
+                    kind: parse_file_type(&kind),
+                    size: size.max(0) as u64,
+                    mtime: row
+                        .get::<_, Option<String>>(3)?
+                        .as_deref()
+                        .map(parse_datetime)
+                        .transpose()
+                        .context("the old index holds an unreadable modification time")?,
+                    mode: row.get(4)?,
+                    uid: row.get(5)?,
+                    gid: row.get(6)?,
+                    user: row.get(7)?,
+                    group: row.get(8)?,
+                    link_target: row.get(9)?,
+                    health: row.get(10)?,
+                });
+            }
+            if batch.len() == CONVERSION_BATCH_SIZE || (row.is_none() && !batch.is_empty()) {
+                ensure!(
+                    !cancelled.load(Ordering::Relaxed),
+                    "index compaction cancelled; original retained"
+                );
+                check_space(parent)?;
+                let transaction = destination.transaction()?;
+                importer.insert(&transaction, &batch)?;
+                transaction.commit()?;
+                entries += batch.len() as u64;
+                if entries / 1_000_000 != (entries - batch.len() as u64) / 1_000_000 {
+                    tracing::info!(entries, "Converting the browse index");
+                }
+                batch.clear();
+            }
+            if row.is_none() {
+                break;
+            }
+        }
+        destination.execute("UPDATE archives SET complete = 1 WHERE id = ?1", [archive])?;
+    }
+    drop(statement);
+    destination.execute_batch("PRAGMA analysis_limit=1000; ANALYZE;")?;
+    drop(destination);
+    snapshot.commit()?;
+    Ok(())
 }
 
 fn check_space(parent: &Path) -> Result<()> {
@@ -320,9 +470,6 @@ fn copy_rows(
         }
         transaction.commit()?;
         copied += batch;
-        if table == "files" && copied > 0 && copied % 1_000_000 == 0 {
-            tracing::info!(entries = copied, "Compacting local browsing index");
-        }
         if batch < 1000 {
             return Ok(copied);
         }
@@ -390,162 +537,169 @@ fn copy_access_attributes(source: &File, target: &File) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::{OptionalExtension, params};
+    use crate::domain::FileType;
+    use crate::index::test_support::{self, LEGACY, Legacy, item};
+    use rusqlite::OptionalExtension;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    fn legacy_fixture(path: &Path, archives: usize, files: usize) {
-        let mut connection = Connection::open(path).unwrap();
-        super::super::initialize_legacy(&connection).unwrap();
-        let transaction = connection.transaction().unwrap();
+    const REPOSITORY: &str = "/temporary-fixture";
+
+    fn entry(path: &str, size: u64) -> ArchiveItem {
+        let mut entry = item(path, FileType::File, size, 1_767_225_600);
+        entry.mode = Some("-rw-r-----".into());
+        entry.group = Some("users".into());
+        entry.health = Some("healthy".into());
+        entry
+    }
+
+    /// An older cache of `archives` archives with `files` long paths each;
+    /// with `changing`, every file changes in every archive.
+    fn legacy_fixture(
+        path: &Path,
+        schema: Legacy,
+        archives: usize,
+        files: usize,
+        changing: bool,
+    ) -> Vec<Vec<ArchiveItem>> {
+        let connection = test_support::legacy_index(path, schema);
+        let parent = format!(
+            "home/example/Documents/{}project",
+            "long-directory-name/".repeat(10)
+        );
+        let mut all = Vec::new();
         for archive in 0..archives {
-            transaction
-                .execute(
-                    "INSERT INTO archives(id,borg_id,name,start,complete) VALUES(?1,?2,?3,?4,1)",
-                    params![
-                        archive + 1,
-                        format!("{archive:064x}"),
-                        format!("snap-{archive}"),
-                        format!("2026-01-{:02}T00:00:00+00:00", archive + 1)
-                    ],
-                )
-                .unwrap();
-            for file in 0..files {
-                let parent = format!(
-                    "home/example/Documents/{}/project",
-                    "long-directory-name/".repeat(10)
-                );
-                let name = format!("file-{file:04}.txt");
-                transaction.execute(
-                    "INSERT INTO files(archive_id,path,parent,name,type,size,mtime,mode,uid,gid,user_name,group_name,link_target,health)
-                     VALUES(?1,?2,?3,?4,'file',?5,'2026-01-01T00:00:00+00:00','-rw-r-----',1000,1000,'example','users',NULL,'healthy')",
-                    params![archive + 1, format!("{parent}/{name}"), parent, name, file + archive],
-                ).unwrap();
-            }
+            let items: Vec<_> = (0..files)
+                .map(|file| {
+                    let size = if changing { file + archive } else { file };
+                    entry(&format!("{parent}/file-{file:04}.txt"), size as u64)
+                })
+                .collect();
+            test_support::legacy_archive(
+                &connection,
+                &format!("snap-{archive}"),
+                archive as i64 + 1,
+                &items,
+            );
+            all.push(items);
         }
-        transaction.execute(
-            "UPDATE index_meta SET repository_id=?1,repository_location='/temporary-fixture',refresh_generation=1,refreshed_at=?2,complete=1",
-            params!["a".repeat(64), crate::domain::utc_now().to_rfc3339()],
-        ).unwrap();
-        transaction.execute(
-            "INSERT INTO jobs(kind,state,started_at,finished_at,files,original_bytes,stats_recorded)
-             VALUES('backup','succeeded','2026-01-01T00:00:00+00:00','2026-01-01T00:01:00+00:00',10,12345,1)", [],
-        ).unwrap();
-        transaction.commit().unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
-    }
-
-    fn file_rows(index: &Index) -> Vec<Vec<Value>> {
-        let connection = index.connect().unwrap();
-        let mut query = connection.prepare(
-            "SELECT archive_id,path,parent,name,type,size,mtime,mode,uid,gid,user_name,group_name,link_target,health
-             FROM files ORDER BY archive_id,path",
-        ).unwrap();
-        query
-            .query_map([], |row| (0..14).map(|i| row.get(i)).collect())
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-    }
-
-    #[test]
-    fn v4_compaction_shares_unchanged_versions_and_preserves_changed_metadata() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("v4.sqlite");
-        let mut connection = Connection::open(&path).unwrap();
-        super::super::initialize_legacy(&connection).unwrap();
+        test_support::mark_complete(&connection, REPOSITORY);
         connection
-            .execute_batch(include_str!("../../tests/fixtures/index-v4.sql"))
+            .execute(
+                "INSERT INTO jobs(kind,state,started_at,finished_at,files,original_bytes,stats_recorded)
+                 VALUES('backup','succeeded','2026-01-01T00:00:00+00:00','2026-01-01T00:01:00+00:00',10,12345,1)",
+                [],
+            )
             .unwrap();
-        let transaction = connection.transaction().unwrap();
-        for archive in 1..=20 {
-            transaction.execute("INSERT INTO archives(id,borg_id,name,start,complete) VALUES(?1,?2,?3,'2026-01-01T00:00:00Z',1)",
-                params![archive, format!("{archive:064x}"), format!("archive-{archive}")]).unwrap();
-            let mut insert = transaction.prepare_cached("INSERT INTO files(archive_id,path,parent,name,type,size,mtime,mode,uid,gid,user_name,group_name,link_target,health)
-                VALUES(?1,?2,'home/example/Documents/project',?3,'file',?4,'2026-01-01T00:00:00Z','-rw-r-----',1000,1000,?5,'users',NULL,'healthy')").unwrap();
-            for file in 0..500 {
-                // One changed file per archive; distinguish NULL from empty text too.
-                let user: Option<&str> = if file == 1 && archive == 2 {
-                    None
-                } else if file == 1 && archive == 3 {
-                    Some("")
-                } else {
-                    Some("example")
-                };
-                insert
-                    .execute(params![
-                        archive,
-                        format!("home/example/Documents/project/file-{file}.txt"),
-                        format!("file-{file}.txt"),
-                        if file == 0 { archive } else { 100 },
-                        user
-                    ])
-                    .unwrap();
-            }
-        }
-        transaction.execute("UPDATE index_meta SET repository_id=?1,repository_location='/fixture',refresh_generation=1,refreshed_at=?2,complete=1",
-            params!["a".repeat(64), crate::domain::utc_now().to_rfc3339()]).unwrap();
-        transaction.commit().unwrap();
         drop(connection);
-        // Ordinary writes leave the old schema intact, including before compaction.
-        let old = Index::open(&path).unwrap();
-        assert_eq!(old.status().unwrap().schema_version, 4);
-        let before_rows = file_rows(&old);
-        let stats = Index::compact(&path).unwrap();
-        let index = Index::open(&path).unwrap();
-        assert_eq!(file_rows(&index), before_rows);
-        assert_eq!(index.status().unwrap().schema_version, INDEX_SCHEMA_VERSION);
-        let versions: u64 = index
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
+        all
+    }
+
+    fn count(index: &Index, table: &str) -> u64 {
+        index
             .connect()
             .unwrap()
-            .query_row("SELECT count(*) FROM file_versions", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(versions, 521);
-        assert!(stats.after_bytes < stats.before_bytes * 8 / 10);
-        eprintln!(
-            "v4 -> v5: {} -> {} bytes, {} entries, {} distinct versions",
-            stats.before_bytes, stats.after_bytes, stats.entries, versions
-        );
-        index.remove_archive("archive-2").unwrap();
-        assert_eq!(index.list_files("archive-3", None).unwrap().len(), 500);
-        assert!(
-            index
-                .connect()
-                .unwrap()
-                .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
-                .optional()
-                .unwrap()
-                .is_none()
-        );
-        index.clear_archives().unwrap();
-        assert_eq!(
-            index
-                .connect()
-                .unwrap()
-                .query_row("SELECT count(*) FROM file_versions", [], |r| r
-                    .get::<_, u64>(0))
-                .unwrap(),
-            0
-        );
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn sorted(mut items: Vec<ArchiveItem>) -> Vec<ArchiveItem> {
+        items.sort_by(|a, b| a.path.cmp(&b.path));
+        items
     }
 
     #[test]
-    fn compact_preserves_history_search_metadata_jobs_and_permissions() {
+    fn conversion_keeps_every_entry_of_every_older_format() {
+        for schema in LEGACY {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("index.sqlite3");
+            let connection = test_support::legacy_index(&path, schema);
+            let mut expected = Vec::new();
+            for archive in 1..=20 {
+                let items: Vec<_> = (0..500)
+                    .map(|file| {
+                        let mut entry = entry(
+                            &format!("home/example/Documents/project/file-{file}.txt"),
+                            if file == 0 { archive as u64 } else { 100 },
+                        );
+                        // One owner change per archive; NULL differs from empty text.
+                        if file == 1 && archive == 2 {
+                            entry.user = None;
+                        } else if file == 1 && archive == 3 {
+                            entry.user = Some(String::new());
+                        }
+                        entry
+                    })
+                    .collect();
+                test_support::legacy_archive(
+                    &connection,
+                    &format!("archive-{archive}"),
+                    archive,
+                    &items,
+                );
+                expected.push(sorted(items));
+            }
+            test_support::mark_complete(&connection, REPOSITORY);
+            drop(connection);
+            let stats = Index::compact(&path).unwrap();
+            let index = Index::open(&path).unwrap();
+            assert_eq!(index.status().unwrap().schema_version, INDEX_SCHEMA_VERSION);
+            assert!(index.is_complete().unwrap(), "{schema:?}");
+            for (archive, items) in expected.iter().enumerate() {
+                assert_eq!(
+                    &index
+                        .list_files(&format!("archive-{}", archive + 1), None)
+                        .unwrap(),
+                    items,
+                    "{schema:?}"
+                );
+            }
+            // 498 unchanged files, 20 sizes of file 0 and 3 owners of file 1.
+            assert_eq!(count(&index, "versions"), 521);
+            // File 1 returns to its first owner, which opens a second span.
+            assert_eq!(count(&index, "spans"), 498 + 20 + 4);
+            assert_eq!(stats.entries, 20 * 500);
+            assert!(stats.after_bytes < stats.before_bytes, "{stats:?}");
+
+            index.remove_archive("archive-2").unwrap();
+            assert_eq!(index.list_files("archive-3", None).unwrap(), expected[2]);
+            assert!(
+                index
+                    .connect()
+                    .unwrap()
+                    .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
+                    .optional()
+                    .unwrap()
+                    .is_none()
+            );
+            index.clear_archives().unwrap();
+            for table in ["versions", "spans", "paths", "names", "names_fts_docsize"] {
+                assert_eq!(count(&index, table), 0, "{table}");
+            }
+        }
+    }
+
+    #[test]
+    fn conversion_preserves_snapshots_jobs_metadata_and_permissions() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("index.sqlite3");
-        legacy_fixture(&path, 4, 12);
+        let archives = legacy_fixture(&path, Legacy::V3, 4, 12, false);
         let old = Index::open_read_only(&path).unwrap();
-        let rows = file_rows(&old);
         let snapshots = serde_json::to_value(old.snapshots().unwrap()).unwrap();
         let jobs = serde_json::to_value(old.recent_jobs(10).unwrap()).unwrap();
-        let searches: Vec<_> = ["file-0003", "txt", "fi", "%", "project", "FILE-0003"]
-            .iter()
-            .map(|q| serde_json::to_value(old.search(q, true).unwrap()).unwrap())
-            .collect();
-        let current_search = serde_json::to_value(old.search("file-0003", false).unwrap()).unwrap();
+        drop(old);
         let stats = Index::compact(&path).unwrap();
-        assert_eq!((stats.entries, stats.unique_paths), (48, 12));
+        // 12 files below 14 directory levels.
+        assert_eq!((stats.entries, stats.unique_paths), (48, 26));
         let index = Index::open(&path).unwrap();
-        assert_eq!(file_rows(&index), rows);
+        for (archive, items) in archives.iter().enumerate() {
+            assert_eq!(
+                &index.list_files(&format!("snap-{archive}"), None).unwrap(),
+                items
+            );
+        }
         assert_eq!(
             serde_json::to_value(index.snapshots().unwrap()).unwrap(),
             snapshots
@@ -554,30 +708,16 @@ mod tests {
             serde_json::to_value(index.recent_jobs(10).unwrap()).unwrap(),
             jobs
         );
-        for (query, expected) in ["file-0003", "txt", "fi", "%", "project", "FILE-0003"]
-            .iter()
-            .zip(searches)
-        {
-            assert_eq!(
-                serde_json::to_value(index.search(query, true).unwrap()).unwrap(),
-                expected
-            );
-        }
-        assert_eq!(
-            serde_json::to_value(index.search("file-0003", false).unwrap()).unwrap(),
-            current_search
-        );
         assert!(
             index
-                .is_usable("/temporary-fixture", std::time::Duration::from_secs(60))
+                .is_usable(REPOSITORY, std::time::Duration::from_secs(60))
                 .unwrap()
         );
-        let item = index.list_files("snap-0", None).unwrap().remove(0);
-        let parent = item.path.rsplit_once('/').unwrap().0;
+        let parent = archives[0][0].path.rsplit_once('/').unwrap().0;
         assert_eq!(
             index
                 .cached_directory_page(
-                    "/temporary-fixture",
+                    REPOSITORY,
                     std::time::Duration::from_secs(60),
                     "snap-0",
                     parent,
@@ -590,93 +730,252 @@ mod tests {
         );
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
-        // Repeat compaction remains lossless and does not require a live backend.
-        Index::compact(&path).unwrap();
-        assert_eq!(file_rows(&Index::open(&path).unwrap()), rows);
+        // Compacting the current format is lossless too and needs no backend.
+        let again = Index::compact(&path).unwrap();
+        assert_eq!((again.entries, again.unique_paths), (48, 26));
+        assert_eq!(
+            Index::open(&path)
+                .unwrap()
+                .list_files("snap-3", None)
+                .unwrap(),
+            archives[3]
+        );
     }
 
     #[test]
-    fn ordinary_legacy_writes_do_not_migrate_or_mislabel_the_index() {
+    fn ordinary_legacy_writes_do_not_convert_or_mislabel_the_index() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("index.sqlite3");
-        legacy_fixture(&path, 1, 2);
+        legacy_fixture(&path, Legacy::V3, 1, 2, false);
         let index = Index::open(&path).unwrap();
-        assert!(!is_compact(&index.connect().unwrap()).unwrap());
         index
             .mark_refresh_started(&crate::domain::RepositoryIdentity {
                 id: "a".repeat(64),
-                location: "/temporary-fixture".into(),
+                location: REPOSITORY.into(),
             })
             .unwrap();
         assert_eq!(
             index.status().unwrap().schema_version,
-            LEGACY_SCHEMA_VERSION
+            super::super::LEGACY_SCHEMA_VERSION
         );
-        assert_eq!(index.list_files("snap-0", None).unwrap().len(), 2);
+        let error = index.list_files("snap-0", None).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("older storage format"),
+            "{error:#}"
+        );
     }
 
     #[test]
-    fn repeated_archive_paths_use_substantially_less_space() {
+    fn unchanged_entries_of_consecutive_archives_share_one_span() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("index.sqlite3");
-        legacy_fixture(&path, 20, 200);
+        legacy_fixture(&path, Legacy::V5, 20, 200, false);
         let stats = Index::compact(&path).unwrap();
         eprintln!(
-            "shared-path fixture: {} -> {} bytes, {} entries / {} paths",
+            "v5 -> v6: {} -> {} bytes, {} entries / {} paths",
             stats.before_bytes, stats.after_bytes, stats.entries, stats.unique_paths
         );
-        assert_eq!((stats.entries, stats.unique_paths), (4000, 200));
-        assert!(stats.after_bytes < stats.before_bytes / 2);
+        let index = Index::open(&path).unwrap();
+        assert_eq!(stats.entries, 4000);
+        assert_eq!(count(&index, "spans"), 200);
+        assert!(stats.after_bytes < stats.before_bytes / 2, "{stats:?}");
     }
 
     #[test]
-    fn removing_archives_keeps_shared_paths_until_the_last_reference() {
+    fn removing_archives_moves_span_ends_and_prunes_what_only_they_held() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("index.sqlite3");
-        legacy_fixture(&path, 3, 8);
-        Index::compact(&path).unwrap();
-        let index = Index::open(path).unwrap();
+        let index = Index::open(root.path().join("index.sqlite3")).unwrap();
+        let shared: Vec<_> = (0..8)
+            .map(|file| entry(&format!("home/example/file-{file:04}"), 1))
+            .collect();
+        let mut middle = shared.clone();
+        middle.push(entry("home/example/only-middle/inner", 1));
+        test_support::archive(&index, "snap-0", 1, &shared);
+        test_support::archive(&index, "snap-1", 2, &middle);
+        test_support::archive(&index, "snap-2", 3, &shared);
+        assert_eq!(count(&index, "spans"), 9);
+
         index.remove_archive("snap-0").unwrap();
         assert_eq!(
             index.search_snapshot("file-0003", "snap-1").unwrap().len(),
             1
         );
-        assert_eq!(
-            index
-                .connect()
-                .unwrap()
-                .query_row("SELECT count(*) FROM file_paths", [], |r| r
-                    .get::<_, i64>(0))
-                .unwrap(),
-            8
-        );
+        index.remove_archive("snap-1").unwrap();
+        assert_eq!(index.list_files("snap-2", None).unwrap(), shared);
+        // The entry only the middle archive held is gone, with its directory.
+        assert!(index.search("only-middle", true).unwrap().is_empty());
+        assert_eq!(count(&index, "paths"), 2 + 8);
+        assert_eq!(count(&index, "spans"), 8);
+
+        // Removing the newest archive moves span ends back, so the next
+        // archive extends only what the remaining newest archive holds.
+        test_support::archive(&index, "snap-3", 4, &shared[..4]);
+        index.remove_archive("snap-3").unwrap();
+        test_support::archive(&index, "snap-4", 5, &shared[4..]);
+        assert_eq!(index.list_files("snap-2", None).unwrap(), shared);
+        assert_eq!(index.list_files("snap-4", None).unwrap(), shared[4..]);
+        assert_eq!(count(&index, "spans"), 8);
+
         index.clear_archives().unwrap();
         assert!(index.search("file", true).unwrap().is_empty());
-        assert_eq!(
-            index
-                .connect()
-                .unwrap()
-                .query_row("SELECT count(*) FROM file_paths", [], |r| r
-                    .get::<_, i64>(0))
-                .unwrap(),
-            0
+        for table in ["paths", "names", "names_fts_docsize", "archives"] {
+            assert_eq!(count(&index, table), 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn an_archive_listing_a_path_twice_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let index = Index::open(root.path().join("index.sqlite3")).unwrap();
+        let mut connection = index.connect().unwrap();
+        let archive = insert_archive(&connection, &test_support::snapshot("twice", 1)).unwrap();
+        let mut importer = tree::Importer::new();
+        importer.begin_archive(&connection, archive).unwrap();
+        let transaction = connection.transaction().unwrap();
+        let duplicate = entry("home/example/file", 1);
+        let error = importer
+            .insert(&transaction, &[duplicate.clone(), duplicate])
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("twice"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn refresh_converts_an_older_index_before_importing() {
+        use crate::restore::test_support::{FakeArchive, FakeEntry};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.sqlite3");
+        let connection = test_support::legacy_index(&path, Legacy::V5);
+        let items = vec![entry("home/example/notes.txt", 3)];
+        test_support::legacy_archive(&connection, "test-archive", 0, &items);
+        // The fake repository and its one archive, as already indexed.
+        connection
+            .execute_batch(&format!(
+                "UPDATE archives SET borg_id = '{}', start = '1970-01-01T00:00:00+00:00';
+                 UPDATE index_meta SET repository_id = '{}', repository_location = '/test',
+                     refresh_generation = 1, refreshed_at = '2026-01-01T00:00:00+00:00', complete = 1;",
+                "a".repeat(64),
+                "f".repeat(64)
+            ))
+            .unwrap();
+        drop(connection);
+        let mut fake = FakeArchive::new();
+        fake.add(
+            Path::new("/home/example/notes.txt"),
+            FakeEntry::File(b"abc".to_vec()),
         );
-        assert_eq!(
-            index
-                .connect()
-                .unwrap()
-                .query_row("SELECT count(*) FROM files_fts_docsize", [], |r| r
-                    .get::<_, i64>(0))
-                .unwrap(),
-            0
+
+        let index = Index::open(&path).unwrap();
+        let stats = index.refresh(&fake).await.unwrap();
+        assert_eq!((stats.archives_added, stats.files_added), (0, 0));
+        let status = index.status().unwrap();
+        assert_eq!(status.schema_version, INDEX_SCHEMA_VERSION);
+        assert!(status.is_complete());
+        assert_eq!(index.list_files("test-archive", None).unwrap(), items);
+    }
+
+    /// Conversion speed and sizes for a cache shaped like a desktop's:
+    /// `cargo test --release --lib benchmark_conversion -- --ignored --nocapture`
+    /// with `BOXUP_BENCH_FILES` and `BOXUP_BENCH_ARCHIVES`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_conversion_of_a_large_older_cache() {
+        let setting = |name: &str, default: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let files = setting("BOXUP_BENCH_FILES", 100_000);
+        let archives = setting("BOXUP_BENCH_ARCHIVES", 20);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.sqlite3");
+        let connection = test_support::legacy_index(&path, Legacy::V5);
+        let started = std::time::Instant::now();
+        for archive in 0..archives {
+            let items: Vec<_> = (0..files)
+                .map(|file| {
+                    // About 13 levels deep; one file in a hundred changes per archive.
+                    let size = if file % 100 == archive % 100 { archive } else { 0 };
+                    entry(
+                        &format!(
+                            "home/example/workspace/project-{}/src/module-{}/component-{}/part-{}/detail/more/even-more/file-{file}.rs",
+                            file / 20_000,
+                            file / 2_000,
+                            file / 200,
+                            file / 20
+                        ),
+                        size as u64,
+                    )
+                })
+                .collect();
+            test_support::legacy_archive(
+                &connection,
+                &format!("archive-{archive:03}"),
+                archive as i64,
+                &items,
+            );
+        }
+        test_support::mark_complete(&connection, REPOSITORY);
+        drop(connection);
+        eprintln!(
+            "built {} entries in {:?}",
+            files * archives,
+            started.elapsed()
         );
+        let started = std::time::Instant::now();
+        let stats = Index::compact(&path).unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "converted {} entries in {:?} ({:.2} µs each): {} -> {} bytes, {} paths",
+            stats.entries,
+            elapsed,
+            elapsed.as_secs_f64() * 1e6 / stats.entries as f64,
+            stats.before_bytes,
+            stats.after_bytes,
+            stats.unique_paths
+        );
+        let index = Index::open(&path).unwrap();
+        let age = std::time::Duration::from_secs(600);
+        let started = std::time::Instant::now();
+        let (page, total) = index
+            .cached_directory_page(
+                REPOSITORY,
+                age,
+                "archive-000",
+                "home/example/workspace/project-0/src/module-0/component-0/part-0/detail/more/even-more",
+                0..200,
+            )
+            .unwrap();
+        eprintln!(
+            "directory page of {} / {total} in {:?}",
+            page.len(),
+            started.elapsed()
+        );
+        let started = std::time::Instant::now();
+        let search = index
+            .search_page(REPOSITORY, age, "file-4242", None, true, 0..50)
+            .unwrap();
+        eprintln!(
+            "search with {} matches in {:?}",
+            search.total,
+            started.elapsed()
+        );
+        let started = std::time::Instant::now();
+        let versions = index
+            .path_versions(
+                REPOSITORY,
+                age,
+                "home/example/workspace/project-0/src/module-0/component-0/part-0/detail/more/even-more/file-0.rs",
+            )
+            .unwrap();
+        eprintln!("{} versions in {:?}", versions.len(), started.elapsed());
     }
 
     #[test]
     fn failed_compaction_keeps_original_bytes_and_removes_replacement() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("index.sqlite3");
-        legacy_fixture(&path, 2, 3);
+        legacy_fixture(&path, Legacy::V3, 2, 3, true);
         Connection::open(&path)
             .unwrap()
             .execute("DROP TABLE jobs", [])
@@ -690,10 +989,76 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_left_by_a_killed_compaction_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.sqlite3");
+        legacy_fixture(&path, Legacy::V3, 1, 2, true);
+        fs::write(
+            root.path().join(".boxup-index-compact-index.sqlite3-stale"),
+            b"partial",
+        )
+        .unwrap();
+        // Another index's replacement in the same directory is not ours.
+        fs::write(
+            root.path().join(".boxup-index-compact-other.sqlite3-x"),
+            b"busy",
+        )
+        .unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        fs::write(&elsewhere, b"keep").unwrap();
+        symlink(
+            &elsewhere,
+            root.path().join(".boxup-index-compact-index.sqlite3-link"),
+        )
+        .unwrap();
+        Index::compact(&path).unwrap();
+        let mut names: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                ".boxup-index-compact-index.sqlite3-link",
+                ".boxup-index-compact-other.sqlite3-x",
+                "elsewhere",
+                "index.sqlite3"
+            ]
+        );
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn a_failed_conversion_leaves_an_empty_index_for_a_rebuild() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("index.sqlite3");
+        legacy_fixture(&path, Legacy::V5, 2, 3, false);
+        // An entry the conversion cannot read.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE file_versions SET mtime = 'garbage' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        let index = Index::open(&path).unwrap();
+        index.upgrade_storage().await.unwrap();
+        let status = index.status().unwrap();
+        assert_eq!(status.schema_version, INDEX_SCHEMA_VERSION);
+        assert!(!status.complete);
+        assert_eq!(status.repository_location.as_deref(), Some(REPOSITORY));
+        assert!(index.snapshots().unwrap().is_empty());
+        assert_eq!(index.recent_jobs(10).unwrap().len(), 1);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn compaction_refuses_symlinks_and_hard_links() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("index.sqlite3");
-        legacy_fixture(&path, 1, 2);
+        legacy_fixture(&path, Legacy::V3, 1, 2, true);
         let bytes = fs::read(&path).unwrap();
         let link = root.path().join("link");
         symlink(&path, &link).unwrap();
@@ -707,7 +1072,7 @@ mod tests {
     fn compaction_preserves_extended_access_metadata() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("index.sqlite3");
-        legacy_fixture(&path, 1, 2);
+        legacy_fixture(&path, Legacy::V3, 1, 2, true);
         let file = File::open(&path).unwrap();
         let key = c"user.boxup-test";
         let value = b"access-metadata";
@@ -742,7 +1107,7 @@ mod tests {
         for update in ["complete=0", "schema_version=2"] {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("index.sqlite3");
-            legacy_fixture(&path, 2, 4);
+            legacy_fixture(&path, Legacy::V3, 2, 4, true);
             Connection::open(&path)
                 .unwrap()
                 .execute(&format!("UPDATE index_meta SET {update}"), [])
@@ -757,7 +1122,7 @@ mod tests {
     fn cancellation_during_copy_retains_original_and_cleans_partial_database() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("index.sqlite3");
-        legacy_fixture(&path, 10, 300);
+        legacy_fixture(&path, Legacy::V3, 10, 300, true);
         let original = fs::read(&path).unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
         let watcher_cancel = cancelled.clone();
@@ -789,7 +1154,7 @@ mod tests {
     fn named_browse_acl_survives_replacement() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("index.sqlite3");
-        legacy_fixture(&path, 1, 2);
+        legacy_fixture(&path, Legacy::V3, 1, 2, true);
         let result = std::process::Command::new("setfacl")
             .args(["-m", "u:12345:r--"])
             .arg(&path)

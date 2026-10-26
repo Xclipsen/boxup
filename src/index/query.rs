@@ -9,14 +9,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, ToSql, params};
+use rusqlite::Connection;
 
-use super::{
-    Index, SearchResult, escape_like, item_from_row, parse_file_type, parse_time, search_from_row,
-    storage,
-};
+use super::{Index, SearchResult, newest_archive, parse_time, search_archives, tree};
 use crate::domain::{ArchiveItem, FileType};
 
 /// Largest page any cached listing or search returns at once.
@@ -79,8 +76,10 @@ impl Index {
     /// Search one snapshot, the newest snapshot, or all snapshots of a usable cache.
     ///
     /// `snapshot` selects one archive; otherwise `all_snapshots` chooses between
-    /// every indexed archive and only the newest one. Queries of at least three
-    /// characters use the trigram FTS index, shorter ones a bounded LIKE scan.
+    /// every indexed archive and only the newest one. Entry names of at least
+    /// three characters are found through the trigram index, shorter ones by a
+    /// bounded scan of the distinct names. A query with a slash must also
+    /// occur in the path.
     pub fn search_page(
         &self,
         repository: &str,
@@ -103,14 +102,12 @@ impl Index {
         );
         validate_page(&page)?;
         self.with_usable_cache(repository, max_age, |connection| {
-            let latest;
+            let newest;
             let snapshot = match (snapshot, all_snapshots) {
-                (Some(name), _) => Some(name),
-                (None, true) => None,
                 (None, false) => {
-                    latest = newest_archive(connection)?;
-                    match latest.as_deref() {
-                        Some(name) => Some(name),
+                    newest = newest_archive(connection)?;
+                    match &newest {
+                        Some(name) => Some(name.as_str()),
                         None => {
                             return Ok(SearchPage {
                                 results: Vec::new(),
@@ -120,8 +117,16 @@ impl Index {
                         }
                     }
                 }
+                (snapshot, _) => snapshot,
             };
-            search_rows(connection, query, snapshot, page)
+            let archives = search_archives(connection, snapshot)?;
+            let count_bound = SEARCH_COUNT_LIMIT.max(page.end);
+            let (results, counted) = tree::search(connection, query, &archives, page, count_bound)?;
+            Ok(SearchPage {
+                results,
+                total: counted.min(count_bound),
+                total_capped: counted > count_bound,
+            })
         })
     }
 
@@ -136,7 +141,21 @@ impl Index {
         ensure!(!path.is_empty(), "archive path cannot be empty");
         self.with_usable_cache(repository, max_age, |connection| {
             let archives = complete_archives(connection)?;
-            let entries = path_entries(connection, path)?;
+            let mut entries = HashMap::new();
+            for span in tree::path_spans(connection, path)? {
+                let key = VersionKey {
+                    kind: span.kind,
+                    size: span.size,
+                    mtime: span.mtime,
+                    mode: span.mode,
+                    link_target: span.link_target,
+                };
+                for archive in archives.iter().filter(|archive| {
+                    (span.first_archive..=span.last_archive).contains(&archive.id)
+                }) {
+                    entries.insert(archive.id, key.clone());
+                }
+            }
             Ok(collapse_versions(&archives, &entries))
         })
     }
@@ -150,17 +169,10 @@ impl Index {
         path: &str,
     ) -> Result<Option<ArchiveItem>> {
         self.with_usable_cache(repository, max_age, |connection| {
-            connection
-                .query_row(
-                    "SELECT f.path, f.type, f.size, f.mtime, f.mode, f.uid, f.gid,
-                            f.user_name, f.group_name, f.link_target, f.health
-                     FROM archives a JOIN files f ON f.archive_id = a.id
-                     WHERE a.name = ?1 AND f.path = ?2 AND a.complete = 1",
-                    params![snapshot, path],
-                    item_from_row,
-                )
-                .optional()
-                .map_err(Into::into)
+            match tree::archive_id(connection, snapshot, true)? {
+                Some(archive) => tree::entry(connection, archive, path),
+                None => Ok(None),
+            }
         })
     }
 }
@@ -175,91 +187,6 @@ fn validate_page(page: &Range<usize>) -> Result<()> {
     Ok(())
 }
 
-fn newest_archive(connection: &Connection) -> Result<Option<String>> {
-    connection
-        .query_row(
-            "SELECT name FROM archives WHERE complete = 1
-             ORDER BY start DESC, name DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
-}
-
-fn search_rows(
-    connection: &Connection,
-    query: &str,
-    snapshot: Option<&str>,
-    page: Range<usize>,
-) -> Result<SearchPage> {
-    // Only fixed SQL fragments are concatenated; user input is always bound.
-    let (source, pattern) = if query.chars().count() >= 3 {
-        let key = if storage::is_compact(connection)? {
-            "path_id"
-        } else {
-            "id"
-        };
-        (
-            format!(
-                "FROM files_fts JOIN files f ON f.{key} = files_fts.rowid
-                 JOIN archives a ON a.id = f.archive_id
-                 WHERE files_fts MATCH :pattern AND a.complete = 1"
-            ),
-            format!("\"{}\"", query.replace('"', "\"\"")),
-        )
-    } else {
-        (
-            "FROM files f JOIN archives a ON a.id = f.archive_id
-             WHERE f.path LIKE :pattern ESCAPE '\\' AND a.complete = 1"
-                .to_owned(),
-            format!("%{}%", escape_like(query)),
-        )
-    };
-    let filter = if snapshot.is_some() {
-        " AND a.name = :snapshot"
-    } else {
-        ""
-    };
-    let count_bound = SEARCH_COUNT_LIMIT.max(page.end);
-    let probe = sqlite_count(count_bound + 1)?;
-    let limit = sqlite_count(page.end - page.start)?;
-    let offset = sqlite_count(page.start)?;
-    let mut bound: Vec<(&str, &dyn ToSql)> = vec![(":pattern", &pattern)];
-    if let Some(name) = &snapshot {
-        bound.push((":snapshot", name));
-    }
-
-    let mut count_params = bound.clone();
-    count_params.push((":bound", &probe));
-    let counted: i64 = connection.query_row(
-        &format!("SELECT count(*) FROM (SELECT 1 {source}{filter} LIMIT :bound)"),
-        count_params.as_slice(),
-        |row| row.get(0),
-    )?;
-    let counted = usize::try_from(counted).context("invalid search result count")?;
-
-    let mut page_params = bound;
-    page_params.push((":limit", &limit));
-    page_params.push((":offset", &offset));
-    let mut statement = connection.prepare(&format!(
-        "SELECT a.name, f.path, f.type, f.size, f.mtime {source}{filter}
-         ORDER BY a.start DESC, a.name, f.path LIMIT :limit OFFSET :offset"
-    ))?;
-    let results = statement
-        .query_map(page_params.as_slice(), search_from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(SearchPage {
-        results,
-        total: counted.min(count_bound),
-        total_capped: counted > count_bound,
-    })
-}
-
-fn sqlite_count(value: usize) -> Result<i64> {
-    i64::try_from(value).context("page bound exceeds SQLite integer range")
-}
-
 fn complete_archives(connection: &Connection) -> Result<Vec<IndexedArchive>> {
     let mut statement = connection
         .prepare("SELECT id, name, start FROM archives WHERE complete = 1 ORDER BY start, name")?;
@@ -271,44 +198,6 @@ fn complete_archives(connection: &Connection) -> Result<Vec<IndexedArchive>> {
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into)
-}
-
-fn path_entries_sql(connection: &Connection) -> Result<&'static str> {
-    Ok(if storage::is_compact(connection)? {
-        // Resolve the unique path once, then use file_entries(path_id, archive_id).
-        "SELECT a.id, f.type, f.size, f.mtime, f.mode, f.link_target
-         FROM files f JOIN archives a ON a.id = f.archive_id
-         WHERE f.path = ?1 AND a.complete = 1"
-    } else {
-        // Legacy files(archive_id, path) is probed once per archive; CROSS JOIN
-        // keeps SQLite from scanning every file row instead.
-        "SELECT a.id, f.type, f.size, f.mtime, f.mode, f.link_target
-         FROM archives a CROSS JOIN files f ON f.archive_id = a.id
-         WHERE f.path = ?1 AND a.complete = 1"
-    })
-}
-
-fn path_entries(connection: &Connection, path: &str) -> Result<HashMap<i64, VersionKey>> {
-    let mut statement = connection.prepare(path_entries_sql(connection)?)?;
-    let rows = statement.query_map([path], |row| {
-        let kind: String = row.get(1)?;
-        let size: i64 = row.get(2)?;
-        Ok((
-            row.get::<_, i64>(0)?,
-            VersionKey {
-                kind: parse_file_type(&kind),
-                size: size.max(0) as u64,
-                mtime: row
-                    .get::<_, Option<String>>(3)?
-                    .map(|value| parse_time(value, 3))
-                    .transpose()?,
-                mode: row.get(4)?,
-                link_target: row.get(5)?,
-            },
-        ))
-    })?;
-    rows.collect::<rusqlite::Result<HashMap<_, _>>>()
         .map_err(Into::into)
 }
 
@@ -365,98 +254,59 @@ fn collapse_versions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Snapshot, utc_now};
-    use std::path::Path;
+    use crate::index::test_support::{self, Legacy, item};
 
     const REPOSITORY: &str = "/temporary-fixture";
     const AGE: Duration = Duration::from_secs(60);
 
+    /// An index built directly, or converted from an older format.
     #[derive(Clone, Copy, Debug)]
-    enum Schema {
-        V3,
-        V4,
-        V5,
+    enum Fixture {
+        Current,
+        Converted(Legacy),
     }
 
-    const SCHEMAS: [Schema; 3] = [Schema::V3, Schema::V4, Schema::V5];
+    const FIXTURES: [Fixture; 4] = [
+        Fixture::Current,
+        Fixture::Converted(Legacy::V3),
+        Fixture::Converted(Legacy::V4),
+        Fixture::Converted(Legacy::V5),
+    ];
 
-    fn create(path: &Path, schema: Schema) -> Index {
-        match schema {
-            Schema::V3 => {
-                super::super::initialize_legacy(&Connection::open(path).unwrap()).unwrap();
-            }
-            Schema::V4 => {
-                let connection = Connection::open(path).unwrap();
-                super::super::initialize_legacy(&connection).unwrap();
-                connection
-                    .execute_batch(include_str!("../../tests/fixtures/index-v4.sql"))
-                    .unwrap();
-            }
-            Schema::V5 => {}
-        }
-        let index = Index::open(path).unwrap();
-        let expected = match schema {
-            Schema::V3 => super::super::LEGACY_SCHEMA_VERSION,
-            Schema::V4 => 4,
-            Schema::V5 => super::super::INDEX_SCHEMA_VERSION,
-        };
-        assert_eq!(index.status().unwrap().schema_version, expected);
-        index
-    }
+    type Archive<'a> = (&'a str, i64, Vec<ArchiveItem>);
 
-    fn mark_complete(index: &Index) {
-        index
-            .connect()
-            .unwrap()
-            .execute(
-                "UPDATE index_meta SET repository_id=?1, repository_location=?2,
-                 refresh_generation=1, refreshed_at=?3, complete=1",
-                params!["a".repeat(64), REPOSITORY, utc_now().to_rfc3339()],
-            )
-            .unwrap();
-    }
-
-    fn item(path: &str, kind: FileType, size: u64, mtime: i64) -> ArchiveItem {
-        ArchiveItem {
-            path: path.into(),
-            kind,
-            size,
-            mtime: DateTime::from_timestamp(mtime, 0),
-            mode: Some("-rw-r--r--".into()),
-            uid: Some(1000),
-            gid: Some(1000),
-            user: Some("example".into()),
-            group: Some("example".into()),
-            link_target: None,
-            health: None,
-        }
-    }
-
-    /// Insert one complete archive; `day` orders archives chronologically.
-    fn add_archive(index: &Index, name: &str, day: i64, items: &[ArchiveItem]) {
-        let mut connection = index.connect().unwrap();
-        let transaction = connection.transaction().unwrap();
-        let snapshot = Snapshot {
-            id: format!("{:064x}", day),
-            name: name.into(),
-            start: DateTime::UNIX_EPOCH + chrono::Duration::days(day),
-            end: None,
-            hostname: None,
-            username: None,
-        };
-        let archive = super::super::insert_archive(&transaction, &snapshot).unwrap();
-        for item in items {
-            super::super::insert_item(&transaction, archive, item).unwrap();
-        }
-        transaction
-            .execute("UPDATE archives SET complete = 1 WHERE id = ?1", [archive])
-            .unwrap();
-        transaction.commit().unwrap();
-    }
-
-    fn search_fixture(schema: Schema) -> (tempfile::TempDir, Index) {
+    /// A complete index holding `archives` in the given order.
+    fn build(fixture: Fixture, archives: &[Archive<'_>]) -> (tempfile::TempDir, Index) {
         let temp = tempfile::tempdir().unwrap();
-        let index = create(&temp.path().join("index.sqlite3"), schema);
+        let path = temp.path().join("index.sqlite3");
+        match fixture {
+            Fixture::Current => {
+                let index = Index::open(&path).unwrap();
+                for (name, day, items) in archives {
+                    test_support::archive(&index, name, *day, items);
+                }
+                test_support::mark_complete(&index.connect().unwrap(), REPOSITORY);
+            }
+            Fixture::Converted(schema) => {
+                let connection = test_support::legacy_index(&path, schema);
+                for (name, day, items) in archives {
+                    test_support::legacy_archive(&connection, name, *day, items);
+                }
+                test_support::mark_complete(&connection, REPOSITORY);
+                drop(connection);
+                Index::compact(&path).unwrap();
+            }
+        }
+        let index = Index::open(&path).unwrap();
+        assert_eq!(
+            index.status().unwrap().schema_version,
+            super::super::INDEX_SCHEMA_VERSION
+        );
+        assert!(index.is_complete().unwrap(), "{fixture:?}");
+        (temp, index)
+    }
+
+    fn search_fixture(fixture: Fixture) -> (tempfile::TempDir, Index) {
         let older: Vec<_> = (0..30)
             .map(|i| {
                 item(
@@ -470,21 +320,18 @@ mod tests {
         let mut newer = older.clone();
         newer.push(item("home/example/ab", FileType::File, 2, 0));
         newer.push(item("home/example/x%y_z", FileType::File, 3, 0));
-        add_archive(&index, "older", 1, &older);
-        add_archive(&index, "newer", 2, &newer);
-        mark_complete(&index);
-        (temp, index)
+        build(fixture, &[("older", 1, older), ("newer", 2, newer)])
     }
 
     #[test]
-    fn paged_search_counts_and_orders_results_on_every_schema() {
-        for schema in SCHEMAS {
-            let (_temp, index) = search_fixture(schema);
-            // Newest snapshot only, FTS path.
+    fn paged_search_counts_and_orders_results_on_every_fixture() {
+        for fixture in FIXTURES {
+            let (_temp, index) = search_fixture(fixture);
+            // Newest snapshot only, trigram index.
             let page = index
                 .search_page(REPOSITORY, AGE, "notes", None, false, 0..20)
                 .unwrap();
-            assert_eq!((page.total, page.total_capped), (30, false), "{schema:?}");
+            assert_eq!((page.total, page.total_capped), (30, false), "{fixture:?}");
             assert_eq!(page.results.len(), 20);
             assert!(page.results.iter().all(|r| r.snapshot == "newer"));
             assert_eq!(page.results[0].path, "home/example/notes-00.txt");
@@ -498,7 +345,7 @@ mod tests {
             let all = index
                 .search_page(REPOSITORY, AGE, "NOTES-0", None, true, 0..500)
                 .unwrap();
-            assert_eq!(all.total, 20, "{schema:?}");
+            assert_eq!(all.total, 20, "{fixture:?}");
             assert_eq!(all.results[0].snapshot, "newer");
             assert_eq!(all.results[10].snapshot, "older");
 
@@ -510,11 +357,11 @@ mod tests {
             assert_eq!(older.results.len(), 5);
             assert!(older.results.iter().all(|r| r.snapshot == "older"));
 
-            // Short queries use LIKE with literal wildcard characters.
+            // Short queries scan the names with literal wildcard characters.
             let short = index
                 .search_page(REPOSITORY, AGE, "ab", None, false, 0..10)
                 .unwrap();
-            assert_eq!(short.total, 1, "{schema:?}");
+            assert_eq!(short.total, 1, "{fixture:?}");
             assert_eq!(short.results[0].path, "home/example/ab");
             assert_eq!(short.results[0].size, 2);
             let literal = index
@@ -537,8 +384,45 @@ mod tests {
     }
 
     #[test]
+    fn search_matches_names_and_a_slash_matches_the_path() {
+        let (_temp, index) = build(
+            Fixture::Current,
+            &[(
+                "only",
+                1,
+                vec![
+                    item("home/example/project", FileType::Directory, 0, 0),
+                    item("home/example/project/notes.txt", FileType::File, 1, 0),
+                    item("home/example/other/notes.txt", FileType::File, 1, 0),
+                ],
+            )],
+        );
+        let paths = |query: &str| {
+            index
+                .search_page(REPOSITORY, AGE, query, None, false, 0..10)
+                .unwrap()
+                .results
+                .into_iter()
+                .map(|result| result.path)
+                .collect::<Vec<_>>()
+        };
+        // A name match; files below a matching directory are not matches.
+        assert_eq!(paths("project"), ["home/example/project"]);
+        assert_eq!(
+            paths("notes"),
+            [
+                "home/example/other/notes.txt",
+                "home/example/project/notes.txt"
+            ]
+        );
+        assert_eq!(paths("Project/NOTES"), ["home/example/project/notes.txt"]);
+        assert_eq!(paths("/example/project/"), ["home/example/project"]);
+        assert!(paths("/").is_empty());
+    }
+
+    #[test]
     fn paged_search_validates_input_and_requires_a_usable_cache() {
-        let (_temp, index) = search_fixture(Schema::V5);
+        let (_temp, index) = search_fixture(Fixture::Current);
         for (query, snapshot, all, page) in [
             ("  ", None, true, 0..10),
             ("notes", Some("older"), true, 0..10),
@@ -594,13 +478,10 @@ mod tests {
 
     #[test]
     fn search_total_is_capped_but_paging_continues() {
-        let temp = tempfile::tempdir().unwrap();
-        let index = create(&temp.path().join("index.sqlite3"), Schema::V5);
         let items: Vec<_> = (0..SEARCH_COUNT_LIMIT + 5)
             .map(|i| item(&format!("data/file-{i:05}"), FileType::File, 1, 0))
             .collect();
-        add_archive(&index, "only", 1, &items);
-        mark_complete(&index);
+        let (_temp, index) = build(Fixture::Current, &[("only", 1, items)]);
         let first = index
             .search_page(REPOSITORY, AGE, "file", None, false, 0..10)
             .unwrap();
@@ -625,9 +506,7 @@ mod tests {
 
     #[test]
     fn empty_index_search_is_empty() {
-        let temp = tempfile::tempdir().unwrap();
-        let index = create(&temp.path().join("index.sqlite3"), Schema::V5);
-        mark_complete(&index);
+        let (_temp, index) = build(Fixture::Current, &[]);
         let page = index
             .search_page(REPOSITORY, AGE, "anything", None, false, 0..10)
             .unwrap();
@@ -636,29 +515,28 @@ mod tests {
     }
 
     #[test]
-    fn versions_collapse_identical_runs_and_report_gaps_on_every_schema() {
-        for schema in SCHEMAS {
-            let temp = tempfile::tempdir().unwrap();
-            let index = create(&temp.path().join("index.sqlite3"), schema);
-            let path = "home/example/notes.txt";
-            let v1 = item(path, FileType::File, 10, 1_000);
-            let mut v1_owner = v1.clone();
-            // Ownership is not part of the version key.
-            v1_owner.user = Some("other".into());
-            let v2 = item(path, FileType::File, 12, 2_000);
-            let mut v3 = item(path, FileType::Symlink, 0, 2_000);
-            v3.link_target = Some("elsewhere".into());
-            let unrelated = item("home/example/other", FileType::File, 1, 0);
-            // Insert out of chronological order to prove ordering by start.
-            add_archive(&index, "a-06", 6, &[v3.clone()]);
-            add_archive(&index, "a-01", 1, &[v1.clone(), unrelated.clone()]);
-            add_archive(&index, "a-02", 2, &[v1_owner]);
-            add_archive(&index, "a-03", 3, std::slice::from_ref(&v2));
-            add_archive(&index, "a-04", 4, std::slice::from_ref(&unrelated));
-            add_archive(&index, "a-05", 5, std::slice::from_ref(&v2));
-            add_archive(&index, "a-07", 7, &[unrelated]);
-            mark_complete(&index);
-
+    fn versions_collapse_identical_runs_and_report_gaps_on_every_fixture() {
+        let path = "home/example/notes.txt";
+        let v1 = item(path, FileType::File, 10, 1_000);
+        let mut v1_owner = v1.clone();
+        // Ownership is not part of the version key.
+        v1_owner.user = Some("other".into());
+        let v2 = item(path, FileType::File, 12, 2_000);
+        let mut v3 = item(path, FileType::Symlink, 0, 2_000);
+        v3.link_target = Some("elsewhere".into());
+        let unrelated = item("home/example/other", FileType::File, 1, 0);
+        // Inserted out of chronological order to prove ordering by start.
+        let archives = [
+            ("a-06", 6, vec![v3.clone()]),
+            ("a-01", 1, vec![v1.clone(), unrelated.clone()]),
+            ("a-02", 2, vec![v1_owner]),
+            ("a-03", 3, vec![v2.clone()]),
+            ("a-04", 4, vec![unrelated.clone()]),
+            ("a-05", 5, vec![v2]),
+            ("a-07", 7, vec![unrelated]),
+        ];
+        for fixture in FIXTURES {
+            let (_temp, index) = build(fixture, &archives);
             let versions = index.path_versions(REPOSITORY, AGE, path).unwrap();
             let summary: Vec<_> = versions
                 .iter()
@@ -680,7 +558,7 @@ mod tests {
                     ("a-05", "a-05", 1, 12, None),
                     ("a-06", "a-06", 1, 0, Some("a-07")),
                 ],
-                "{schema:?}"
+                "{fixture:?}"
             );
             let day = |d| DateTime::UNIX_EPOCH + chrono::Duration::days(d);
             assert_eq!(versions[0].first_seen, day(1));
@@ -706,17 +584,19 @@ mod tests {
 
     #[test]
     fn version_queries_ignore_incomplete_archives() {
-        let temp = tempfile::tempdir().unwrap();
-        let index = create(&temp.path().join("index.sqlite3"), Schema::V5);
         let path = "home/example/file";
-        add_archive(&index, "a-01", 1, &[item(path, FileType::File, 1, 0)]);
-        add_archive(&index, "a-02", 2, &[item(path, FileType::File, 2, 0)]);
+        let (_temp, index) = build(
+            Fixture::Current,
+            &[
+                ("a-01", 1, vec![item(path, FileType::File, 1, 0)]),
+                ("a-02", 2, vec![item(path, FileType::File, 2, 0)]),
+            ],
+        );
         index
             .connect()
             .unwrap()
             .execute("UPDATE archives SET complete = 0 WHERE name = 'a-02'", [])
             .unwrap();
-        mark_complete(&index);
         let versions = index.path_versions(REPOSITORY, AGE, path).unwrap();
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].last_snapshot, "a-01");
@@ -733,33 +613,32 @@ mod tests {
     }
 
     #[test]
-    fn cached_entry_returns_exact_metadata_on_every_schema() {
-        for schema in SCHEMAS {
-            let temp = tempfile::tempdir().unwrap();
-            let index = create(&temp.path().join("index.sqlite3"), schema);
-            let mut link = item("home/example/link", FileType::Symlink, 0, 5);
-            link.link_target = Some("../target".into());
-            link.health = Some("healthy".into());
-            add_archive(
-                &index,
-                "a-01",
-                1,
-                &[
-                    link.clone(),
-                    item("home/example", FileType::Directory, 0, 4),
-                ],
-            );
-            mark_complete(&index);
+    fn cached_entry_returns_exact_metadata_on_every_fixture() {
+        let mut link = item("home/example/link", FileType::Symlink, 0, 5);
+        link.link_target = Some("../target".into());
+        link.health = Some("healthy".into());
+        let archives = [(
+            "a-01",
+            1,
+            vec![
+                link.clone(),
+                item("home/example", FileType::Directory, 0, 4),
+            ],
+        )];
+        for fixture in FIXTURES {
+            let (_temp, index) = build(fixture, &archives);
             assert_eq!(
                 index
                     .cached_entry(REPOSITORY, AGE, "a-01", "home/example/link")
                     .unwrap(),
-                Some(link),
-                "{schema:?}"
+                Some(link.clone()),
+                "{fixture:?}"
             );
             for (snapshot, path) in [
                 ("a-01", "home/example/lin"),
                 ("a-01", "home/example/link/"),
+                ("a-01", "home"),
+                ("a-01", ""),
                 ("missing", "home/example/link"),
             ] {
                 assert!(
@@ -773,35 +652,35 @@ mod tests {
     }
 
     #[test]
-    fn compacted_index_returns_identical_search_and_versions() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("index.sqlite3");
-        let index = create(&path, Schema::V3);
-        for day in 1..=4 {
-            let items: Vec<_> = (0..20)
-                .map(|i| {
-                    item(
-                        &format!("home/example/doc-{i:02}"),
-                        FileType::File,
-                        if i == 0 { day as u64 } else { 7 },
-                        0,
-                    )
-                })
-                .collect();
-            add_archive(&index, &format!("a-{day:02}"), day, &items);
-        }
-        mark_complete(&index);
-        let search = |index: &Index| {
-            serde_json::to_value(
-                index
-                    .search_page(REPOSITORY, AGE, "doc-0", None, true, 5..25)
-                    .unwrap()
-                    .results,
-            )
-            .unwrap()
-        };
-        let versions = |index: &Index| {
+    fn converted_index_returns_the_same_search_and_versions() {
+        let archives: Vec<_> = (1..=4)
+            .map(|day| {
+                let items: Vec<_> = (0..20)
+                    .map(|i| {
+                        item(
+                            &format!("home/example/doc-{i:02}"),
+                            FileType::File,
+                            if i == 0 { day as u64 } else { 7 },
+                            0,
+                        )
+                    })
+                    .collect();
+                (
+                    ["a-01", "a-02", "a-03", "a-04"][day as usize - 1],
+                    day,
+                    items,
+                )
+            })
+            .collect();
+        let observe = |index: &Index| {
             (
+                serde_json::to_value(
+                    index
+                        .search_page(REPOSITORY, AGE, "doc-0", None, true, 5..25)
+                        .unwrap()
+                        .results,
+                )
+                .unwrap(),
                 index
                     .path_versions(REPOSITORY, AGE, "home/example/doc-00")
                     .unwrap(),
@@ -810,69 +689,14 @@ mod tests {
                     .unwrap(),
             )
         };
-        let before = (search(&index), versions(&index));
-        drop(index);
-        Index::compact(&path).unwrap();
-        let compacted = Index::open(&path).unwrap();
-        assert_eq!(
-            compacted.status().unwrap().schema_version,
-            super::super::INDEX_SCHEMA_VERSION
-        );
-        assert_eq!((search(&compacted), versions(&compacted)), before);
-        assert_eq!(before.1.0.len(), 4);
-        assert_eq!(before.1.1.len(), 1);
-        assert_eq!(before.1.1[0].snapshots, 4);
-    }
-
-    fn query_plan(connection: &Connection, sql: &str, parameters: &[&str]) -> Vec<String> {
-        let mut statement = connection
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap();
-        statement
-            .query_map(rusqlite::params_from_iter(parameters), |row| row.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-    }
-
-    #[test]
-    fn path_lookups_use_indexes_instead_of_scanning_file_rows() {
-        for schema in SCHEMAS {
-            let temp = tempfile::tempdir().unwrap();
-            let index = create(&temp.path().join("index.sqlite3"), schema);
-            // Realistic table shapes, so ANALYZE statistics do not favour scans.
-            let items: Vec<_> = (0..500)
-                .map(|i| item(&format!("home/example/f-{i}"), FileType::File, i, 0))
-                .collect();
-            for day in 1..=5 {
-                add_archive(&index, &format!("a-{day:02}"), day, &items);
-            }
-            let connection = index.connect().unwrap();
-            for analyzed in [false, true] {
-                if analyzed {
-                    connection.execute_batch("ANALYZE").unwrap();
-                }
-                let versions = query_plan(
-                    &connection,
-                    path_entries_sql(&connection).unwrap(),
-                    &["home/example"],
-                );
-                let entry = query_plan(
-                    &connection,
-                    "SELECT f.path FROM archives a JOIN files f ON f.archive_id = a.id
-                     WHERE a.name = ?1 AND f.path = ?2 AND a.complete = 1",
-                    &["a-01", "home/example"],
-                );
-                // `f` is the legacy table or the compact view's file_entries alias.
-                for plan in [&versions, &entry] {
-                    assert!(
-                        plan.iter().all(|step| !step.starts_with("SCAN f")
-                            && !step.starts_with("SCAN p")
-                            && !step.starts_with("SCAN file")),
-                        "{schema:?} analyzed={analyzed}: {plan:?}"
-                    );
-                }
-            }
+        let (_temp, current) = build(Fixture::Current, &archives);
+        let expected = observe(&current);
+        assert_eq!(expected.1.len(), 4);
+        assert_eq!(expected.2.len(), 1);
+        assert_eq!(expected.2[0].snapshots, 4);
+        for schema in test_support::LEGACY {
+            let (_temp, converted) = build(Fixture::Converted(schema), &archives);
+            assert_eq!(observe(&converted), expected, "{schema:?}");
         }
     }
 }
