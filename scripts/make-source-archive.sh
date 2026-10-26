@@ -2,7 +2,7 @@
 set -eu
 
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-version=0.3.0
+version=0.3.1
 epoch=${SOURCE_DATE_EPOCH:-0}
 output_dir=${BOXUP_OUTPUT_DIR:-"$project_dir/dist"}
 archive="$output_dir/boxup-$version.tar.gz"

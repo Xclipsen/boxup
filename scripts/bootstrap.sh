@@ -11,7 +11,7 @@ if command -v pacman >/dev/null 2>&1; then
   sh scripts/vendor-dependencies.sh
   sh scripts/prepare-arch-package.sh
   (cd packaging/arch && makepkg --cleanbuild --force)
-  package=$(find packaging/arch -maxdepth 1 -name 'boxup-0.3.0-1-*.pkg.tar.zst' -print -quit)
+  package=$(find packaging/arch -maxdepth 1 -name 'boxup-0.3.1-1-*.pkg.tar.zst' -print -quit)
   [ -n "$package" ]
   pkexec pacman -U "$project_dir/$package"
 elif command -v apt-get >/dev/null 2>&1; then
@@ -20,7 +20,7 @@ elif command -v apt-get >/dev/null 2>&1; then
   cargo fetch --locked
   sh scripts/vendor-dependencies.sh
   ./packaging/debian/build-deb.sh
-  package=$(find dist -maxdepth 1 -name 'boxup_0.3.0-1_*.deb' -print -quit)
+  package=$(find dist -maxdepth 1 -name 'boxup_0.3.1-1_*.deb' -print -quit)
   [ -n "$package" ]
   pkexec apt-get install "$project_dir/$package"
 else
