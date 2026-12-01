@@ -1,18 +1,18 @@
 # Maintainer: Xclipsen <101043764+Xclipsen@users.noreply.github.com>
 pkgname=boxup
-pkgver=0.2.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc='Policy-focused Borg 1.4 backup frontend'
 arch=('x86_64' 'aarch64')
 license=('MIT')
 url='https://github.com/Xclipsen/boxup'
-depends=('acl' 'bash-completion' 'borg>=1.4' 'curl' 'fuse3' 'libnotify' 'openssh' 'polkit' 'python' 'python-pyfuse3' 'rsync' 'sqlite' 'sudo' 'systemd')
+depends=('acl' 'age' 'bash-completion' 'borg>=1.4' 'curl' 'fuse3' 'openssh' 'polkit' 'python' 'python-pyfuse3' 'rsync' 'sqlite' 'sudo' 'systemd' 'tar')
 optdepends=('docker: Docker consistency snapshots')
 makedepends=('rust>=1.85')
 options=('!debug')
 install=boxup.install
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('e6ea0cd9f10df536f2baa6e2cedfda99b8bef47d9fb324fd2357cf0f491066e9')
+sha256sums=('342f7d350021e31a8dd04bba4fd5b53c370b6b6376926e92d808f2dc4caae9f3')
 
 prepare() {
   cd "$pkgname-$pkgver"
@@ -37,6 +37,8 @@ package() {
   cd "$pkgname-$pkgver"
   install -Dm755 target/release/boxup "$pkgdir/usr/bin/boxup"
   install -Dm755 target/release/boxup-root "$pkgdir/usr/lib/boxup/boxup-root"
+  install -Dm755 target/release/boxup-remote "$pkgdir/usr/lib/boxup/boxup-remote"
+  install -Dm755 target/release/boxup-session "$pkgdir/usr/lib/boxup/boxup-session"
   install -Dm755 scripts/setup-profile.sh "$pkgdir/usr/lib/boxup/setup-profile"
   install -Dm755 scripts/setup-backup-sudo.sh "$pkgdir/usr/lib/boxup/setup-backup-sudo"
   install -Dm755 scripts/setup-automation.sh "$pkgdir/usr/lib/boxup/setup-automation"
@@ -51,9 +53,6 @@ package() {
   install -d "$pkgdir/usr/lib/systemd/system"
   install -m644 packaging/systemd/*.service packaging/systemd/*.timer \
     "$pkgdir/usr/lib/systemd/system/"
-  install -Dm644 packaging/systemd/boxup-notify@.service \
-    "$pkgdir/usr/lib/systemd/user/boxup-notify@.service"
-  rm -f "$pkgdir/usr/lib/systemd/system/boxup-notify@.service"
   install -Dm644 examples/desktop.toml "$pkgdir/usr/share/doc/boxup/examples/desktop.toml"
   install -Dm644 examples/ubuntu-docker-vps.toml \
     "$pkgdir/usr/share/doc/boxup/examples/ubuntu-docker-vps.toml"
@@ -61,5 +60,7 @@ package() {
   install -Dm644 AGENTS.md "$pkgdir/usr/share/doc/boxup/AGENTS.md"
   install -Dm644 docs/RESTORE.md "$pkgdir/usr/share/doc/boxup/RESTORE.md"
   install -Dm644 docs/RESTORE.md "$pkgdir/usr/share/doc/boxup/docs/RESTORE.md"
+  install -Dm644 docs/QUICKSHELL.md "$pkgdir/usr/share/doc/boxup/docs/QUICKSHELL.md"
+  install -Dm644 docs/PROTOCOL.md "$pkgdir/usr/share/doc/boxup/docs/PROTOCOL.md"
   install -Dm644 SECURITY.md "$pkgdir/usr/share/doc/boxup/SECURITY.md"
 }

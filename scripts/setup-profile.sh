@@ -103,7 +103,12 @@ ssh_key="/etc/boxup/${profile}_ed25519"
 maintenance_key="/etc/boxup/${profile}_maintenance_ed25519"
 index_dir="/var/lib/boxup-index/$profile"
 index="$index_dir/index.sqlite3"
-lock="/var/lib/boxup/$profile/boxup.lock"
+# The repository lock stays root-only: flock works on read-only descriptors,
+# so a browse user who could open it could stall every backup and restore.
+# Status readers only test the activity file (see docs/PROTOCOL.md).
+lock="/var/lib/boxup/$profile/repository.lock"
+legacy_lock="/var/lib/boxup/$profile/boxup.lock"
+activity="/var/lib/boxup/$profile/activity.lock"
 validation_marker="/var/lib/boxup/$profile/requires-live-validation"
 setup_mode_file="/var/lib/boxup/$profile/setup-mode"
 dropin="/etc/systemd/system/boxup-backup-server@$profile.timer.d"
@@ -118,7 +123,8 @@ credential_requirements=$(/usr/bin/boxup --config "$config_source" config creden
   exit 1
 }
 
-for target in "$system_config" "$passphrase" "$ssh_key" "$index" "$lock" "$setup_mode_file" "$sudoers_rule"; do
+for target in "$system_config" "$passphrase" "$ssh_key" "$index" "$lock" "$legacy_lock" \
+  "$activity" "$setup_mode_file" "$sudoers_rule"; do
   { [ ! -e "$target" ] && [ ! -L "$target" ]; } || {
     printf 'Target already exists; refusing to overwrite: %s\n' "$target" >&2
     exit 1
@@ -211,8 +217,8 @@ setfacl -m "u:$browse_uid:--x" /var/lib/boxup-index
 setfacl -m "u:$browse_uid:--x" "$index_dir"
 setfacl -m "u:$browse_uid:r--" "$index"
 install -m 0600 -o root -g root /dev/null "$lock"
+install -m 0644 -o root -g root /dev/null "$activity"
 setfacl -m "u:$browse_uid:--x" /var/lib/boxup "/var/lib/boxup/$profile"
-setfacl -m "u:$browse_uid:r--" "$lock"
 
 install -d -m 0700 -o "$browse_uid" -g "$browse_gid" "$browse_home/.config/boxup"
 browse_temporary=$(mktemp)

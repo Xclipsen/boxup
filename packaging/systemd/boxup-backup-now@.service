@@ -1,4 +1,5 @@
 [Unit]
+OnSuccess=boxup-index-due@%i.service
 Description=Run Boxup backup now for %i
 After=network-online.target
 Wants=network-online.target
@@ -31,7 +32,7 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
-TimeoutStartSec=24h
+TimeoutStartSec=48h
 TimeoutStopSec=2h
 KillSignal=SIGTERM
 KillMode=mixed

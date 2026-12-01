@@ -1,6 +1,4 @@
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -207,6 +205,19 @@ async fn backup_excludes_only_the_selected_mount_staged_this_run() {
     let unselected = literal_prefix(&temp.path().join("unselected-volume"));
     assert!(request.excludes.contains(&selected));
     assert!(!request.excludes.contains(&unselected));
+    for internal in [
+        "pp:var/lib/boxup-restore",
+        "pp:var/lib/boxup-index",
+        "sh:**/.boxup-restore",
+        "sh:**/.boxup-index-compact-*",
+    ] {
+        assert!(request.excludes.iter().any(|pattern| pattern == internal));
+    }
+    let journal = format!(
+        "pf:{}-journal",
+        config.index.path.strip_prefix("/").unwrap().display()
+    );
+    assert!(request.excludes.contains(&journal));
 }
 
 #[tokio::test]
@@ -711,6 +722,7 @@ printf '%s\n' "$*" >>'{}'
             max_bytes: 1_000_000,
         },
         index: IndexConfig {
+            max_bytes: boxup::config::default_index_max_bytes(),
             path: root.join("index/index.sqlite3"),
         },
         schedule: ScheduleConfig {
@@ -721,6 +733,7 @@ printf '%s\n' "$*" >>'{}'
         notifications: NotificationsConfig {
             enabled: false,
             discord_webhook_file: None,
+            ..Default::default()
         },
         docker: DockerConfig {
             enabled: true,
@@ -888,13 +901,17 @@ impl Backend for RecordingBackend {
 }
 
 fn write_executable(path: &Path, content: &str) {
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = fs::File::create(&temporary).unwrap();
-    file.write_all(content.as_bytes()).unwrap();
-    file.sync_all().unwrap();
-    let mut permissions = file.metadata().unwrap().permissions();
-    permissions.set_mode(0o700);
-    file.set_permissions(permissions).unwrap();
-    drop(file);
-    fs::rename(temporary, path).unwrap();
+    // A separate process writes the executable: a write descriptor held here
+    // could be inherited by a child another test forks concurrently and make
+    // the exec fail with ETXTBSY.
+    let source = path.with_extension(format!("source-{}", std::process::id()));
+    fs::write(&source, content).unwrap();
+    let status = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "0700"])
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::remove_file(source).unwrap();
 }

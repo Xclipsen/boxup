@@ -13,6 +13,8 @@ use crate::domain::{
 pub type FileStream = Pin<Box<dyn Stream<Item = Result<ArchiveItem>> + Send>>;
 pub type DiffStream = Pin<Box<dyn Stream<Item = Result<DiffEntry>> + Send>>;
 
+// async_trait marks its boxed futures #[must_use] again.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait Backend: Send + Sync {
     async fn preflight(&self) -> Result<()>;

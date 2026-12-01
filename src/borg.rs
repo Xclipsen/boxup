@@ -17,7 +17,7 @@ use nix::unistd::Uid;
 use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -75,14 +75,17 @@ impl BorgRunner {
     {
         let (mut command, passphrase) = self.command(args, cwd, admin).await?;
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let child = spawn_with_passphrase(command, passphrase).await?;
+        let mut child = spawn_with_passphrase(command, passphrase).await?;
         let mut process_group = ProcessGroupGuard::new(&child);
-        let output = child
-            .wait_with_output()
-            .await
-            .context("failed to wait for Borg")?;
+        let stdout = child.stdout.take().context("Borg stdout unavailable")?;
+        let stderr = child.stderr.take().context("Borg stderr unavailable")?;
+        let (status, stdout, stderr) = tokio::join!(
+            child.wait(),
+            crate::pipe::read_limited(stdout, 16 * 1024 * 1024),
+            crate::pipe::read_capped(stderr, 64 * 1024)
+        );
         process_group.disarm();
-        classify_output(output.status.code(), output.stdout, output.stderr)
+        classify_output(status?.code(), stdout?, stderr?.0)
     }
 
     async fn run_extract_with_progress<I, S>(
@@ -99,19 +102,19 @@ impl BorgRunner {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = spawn_with_passphrase(command, passphrase).await?;
         let mut process_group = ProcessGroupGuard::new(&child);
-        let mut stdout = child.stdout.take().context("Borg stdout was unavailable")?;
+        let stdout = child.stdout.take().context("Borg stdout was unavailable")?;
         let stderr = child.stderr.take().context("Borg stderr was unavailable")?;
-        let stdout_task = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).await?;
-            Result::<Vec<u8>>::Ok(bytes)
-        });
+        let stdout_task =
+            tokio::spawn(async move { crate::pipe::read_limited(stdout, 16 * 1024 * 1024).await });
         let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Some(line) = lines.next_line().await? {
-                if line.len() > 64 * 1024 {
-                    continue;
-                }
+            let mut lines = BufReader::new(stderr);
+            loop {
+                let line = match crate::pipe::next_line(&mut lines, 64 * 1024).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 let Ok(event) = serde_json::from_str::<BorgProgressLine>(&line) else {
                     continue;
                 };
@@ -153,21 +156,21 @@ impl BorgRunner {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = spawn_with_passphrase(command, passphrase).await?;
         let mut process_group = ProcessGroupGuard::new(&child);
-        let mut stdout = child.stdout.take().context("Borg stdout was unavailable")?;
+        let stdout = child.stdout.take().context("Borg stdout was unavailable")?;
         let stderr = child.stderr.take().context("Borg stderr was unavailable")?;
-        let stdout_task = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).await?;
-            Result::<Vec<u8>>::Ok(bytes)
-        });
+        let stdout_task =
+            tokio::spawn(async move { crate::pipe::read_limited(stdout, 16 * 1024 * 1024).await });
         let progress_output = progress.clone();
         let stderr_task = tokio::spawn(async move {
             let mut diagnostics = Vec::new();
-            let mut lines = BufReader::new(stderr).lines();
-            while let Some(line) = lines.next_line().await? {
-                if line.len() > 64 * 1024 {
-                    continue;
-                }
+            let mut lines = BufReader::new(stderr);
+            loop {
+                let line = match crate::pipe::next_line(&mut lines, 64 * 1024).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 if let Ok(event) = serde_json::from_str::<BorgCreateProgressLine>(&line) {
                     if event.kind.as_deref() == Some("archive_progress") && !event.finished {
                         if let (
@@ -217,14 +220,16 @@ impl BorgRunner {
         let wait = child.wait();
         tokio::pin!(wait);
         let mut cancelled = *cancel.borrow();
+        let mut cancel_open = true;
         let status = if cancelled {
             wait_for_cancelled_borg(&mut wait, pid).await?
         } else {
             loop {
                 tokio::select! {
                     status = &mut wait => break status.context("failed to wait for Borg")?,
-                    changed = cancel.changed() => {
+                    changed = cancel.changed(), if cancel_open => {
                         if changed.is_err() {
+                            cancel_open = false;
                             continue;
                         }
                         if *cancel.borrow_and_update() {
@@ -265,17 +270,25 @@ impl BorgRunner {
         let (sender, receiver) = mpsc::channel(128);
         tokio::spawn(async move {
             let stderr_task = tokio::spawn(async move {
-                let mut bytes = Vec::new();
-                let _ = BufReader::new(stderr).read_to_end(&mut bytes).await;
-                bytes
+                crate::pipe::read_capped(stderr, 64 * 1024)
+                    .await
+                    .map(|v| v.0)
+                    .unwrap_or_default()
             });
-            let mut lines = BufReader::new(stdout).lines();
+            let mut lines = BufReader::new(stdout);
+            let mut interrupted = false;
             loop {
-                match lines.next_line().await {
+                let line = tokio::select! {
+                    _ = sender.closed() => { interrupted = true; break; },
+                    line = crate::pipe::next_line(&mut lines, 1024 * 1024) => line,
+                };
+                match line {
                     Ok(Some(line)) if line.trim().is_empty() => continue,
                     Ok(Some(line)) => {
                         let parsed = parse(&line);
-                        if sender.send(parsed).await.is_err() {
+                        let invalid = parsed.is_err();
+                        if sender.send(parsed).await.is_err() || invalid {
+                            interrupted = true;
                             if let Some(pid) = process_group.pid {
                                 let _ = nix::sys::signal::killpg(
                                     pid,
@@ -287,6 +300,7 @@ impl BorgRunner {
                     }
                     Ok(None) => break,
                     Err(error) => {
+                        interrupted = true;
                         let _ = sender.send(Err(error.into())).await;
                         if let Some(pid) = process_group.pid {
                             let _ =
@@ -296,7 +310,23 @@ impl BorgRunner {
                     }
                 }
             }
-            let status = child.wait().await;
+            let status = if interrupted {
+                if let Some(pid) = process_group.pid {
+                    let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGTERM);
+                }
+                match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+                    Ok(status) => status,
+                    Err(_) => {
+                        if let Some(pid) = process_group.pid {
+                            let _ =
+                                nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
+                        }
+                        child.wait().await
+                    }
+                }
+            } else {
+                child.wait().await
+            };
             process_group.disarm();
             let stderr = stderr_task.await.unwrap_or_default();
             match status {
@@ -528,23 +558,26 @@ impl Backend for BorgBackend {
 
     async fn list_files(&self, snapshot: &str, path: Option<&str>) -> Result<FileStream> {
         validate_id("snapshot", snapshot)?;
+        if let Some(path) = path {
+            validate_literal_archive_path(path)?;
+        }
+        let mut args: Vec<OsString> = vec!["list".into(), "--json-lines".into()];
+        if let Some(path) = path {
+            args.extend([
+                "--pattern".into(),
+                format!("+ pp:{path}").into(),
+                "--pattern".into(),
+                "- pp:".into(),
+            ]);
+        }
+        args.push(format!("::{snapshot}").into());
         let stream = self
             .runner
-            .stream_json_lines(
-                ["list", "--json-lines", &format!("::{snapshot}")],
-                false,
-                parse_archive_item,
-            )
+            .stream_json_lines(args, false, parse_archive_item)
             .await?;
-        let filter = path.map(str::to_owned);
-        if let Some(prefix) = &filter {
-            validate_literal_archive_path(prefix)?;
-        }
+        let prefix = path.map(str::to_owned);
         Ok(Box::pin(stream.try_filter(move |item| {
-            let included = filter
-                .as_ref()
-                .is_none_or(|prefix| path_matches(&item.path, prefix));
-            futures::future::ready(included)
+            futures::future::ready(prefix.as_ref().is_none_or(|p| path_matches(&item.path, p)))
         })))
     }
 

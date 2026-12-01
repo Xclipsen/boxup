@@ -1,72 +1,238 @@
 #compdef boxup
 
-local -a commands
+local -a commands help_opts
 commands=(
   'setup:open the guided setup'
   'automation:manage automatic backups and indexing'
   'init:initialize a verified new repository'
   'backup:create a backup archive'
   'status:show local backup and index status'
+  'ui:stable cache-only JSON interface'
   'snapshots:list snapshots'
   'ls:list archive contents'
   'search:search the local index'
-  'restore:restore selected paths'
+  'versions:show cached versions of one path'
+  'restore:restore selected paths as a copy or in place'
+  'restores:list, undo, redo or discard in-place restores'
+  'items:list, plan or restore restore items'
   'mount:mount a snapshot'
   'umount:unmount a snapshot'
   'diff:compare snapshots'
   'prune:apply retention policy'
   'check:check repository integrity'
+  'rehearse:restore a sample and compare it with live files'
   'index:manage the local index'
   'config:validate or describe configuration'
   'key:manage repository key export'
-  'audit:audit configured workloads'
-  'tui:open the terminal dashboard'
+  'audit:audit configured workloads and backup sources'
+  'doctor:run read-only health checks'
+  'recovery:manage encrypted recovery bundles'
+  'packages:compare archived package lists with this system'
   'help:show command help'
 )
+help_opts=('(-h --help)'{-h,--help}'[show help]')
 
-local context state line command
+local context state state_descr line
+typeset -A opt_args
+
 _arguments -C \
-  '(-h --help)'{-h,--help}'[show help]' \
+  $help_opts \
   '(-V --version)'{-V,--version}'[show version]' \
   '--config=[configuration file]:file:_files' \
   '--browse-config=[browse descriptor]:file:_files' \
   '1:command:->command' \
-  '*::argument:->arguments'
+  '*::argument:->arguments' && return
 
 case $state in
   command)
-    _describe 'boxup command' commands
+    _describe -t commands 'boxup command' commands
     ;;
   arguments)
-    if (( ${words[(I)validate]} || ${words[(I)browse-descriptor]} )); then
-      _values 'option' --system-profile --help
-      return
-    fi
-    if (( ${words[(I)export]} )); then
-      _values 'option' --to --help
-      return
-    fi
-    if (( ${words[(I)docker]} )); then
-      _values 'option' --json --running --help
-      return
-    fi
-    for command in ${words[2,-1]}; do
-      case $command in
-        backup) _values 'backup command' run --help; return ;;
-        automation) _values 'automation command' enable disable status --json --help; return ;;
-        status) _values 'option' --json --help; return ;;
-        snapshots|ls) _values 'option' --json --live --help; return ;;
-        search) _values 'option' --all-snapshots --json --help; return ;;
-        restore) _values 'option' --to --overwrite --sudo --help; return ;;
-        diff) _values 'option' --json --help; return ;;
-        prune) _values 'option' --dry-run --help; return ;;
-        check) _values 'option' --verify-data --help; return ;;
-        index) _values 'index command' refresh --help; return ;;
-        config) _values 'config command' validate browse-descriptor --help; return ;;
-        key) _values 'key command' export --help; return ;;
-        audit) _values 'audit command' docker --help; return ;;
-      esac
-    done
-    _files
+    case $words[1] in
+      automation)
+        if (( CURRENT == 2 )); then
+          _values 'automation command' enable disable status
+        elif [[ $words[2] == status ]]; then
+          _arguments $help_opts '--json[print JSON]'
+        else
+          _arguments $help_opts
+        fi
+        ;;
+      backup)
+        _arguments $help_opts '1::backup command:(run)'
+        ;;
+      status|doctor)
+        _arguments $help_opts '--json[print JSON]'
+        ;;
+      ui)
+        if (( CURRENT == 2 )); then
+          _values 'ui command' status snapshots browse search versions items
+          return
+        fi
+        case $words[2] in
+          browse)
+            _arguments $help_opts \
+              '--offset=[first entry]:offset:' \
+              '--limit=[entries per page]:limit:' \
+              '--compare[compare entries below $HOME with live metadata]' \
+              '2:snapshot:' '3::parent directory:'
+            ;;
+          search)
+            _arguments $help_opts \
+              '--all-snapshots[search every cached snapshot]' \
+              '--offset=[first result]:offset:' \
+              '--limit=[results per page]:limit:' \
+              '2:query:'
+            ;;
+          versions)
+            _arguments $help_opts '2:path:_files'
+            ;;
+          items)
+            _arguments $help_opts '2:snapshot:'
+            ;;
+          *)
+            _arguments $help_opts
+            ;;
+        esac
+        ;;
+      snapshots)
+        _arguments $help_opts '--json[print JSON]' '--live[query the live repository]'
+        ;;
+      ls)
+        _arguments $help_opts '--json[print JSON]' '--live[query the live repository]' \
+          '1:snapshot:' '2::path:'
+        ;;
+      search)
+        _arguments $help_opts '--all-snapshots[search every cached snapshot]' \
+          '--json[print JSON]' '1:query:'
+        ;;
+      versions)
+        _arguments $help_opts '--json[print JSON]' '1:path:_files'
+        ;;
+      restore)
+        _arguments $help_opts \
+          '--to=[new or empty destination directory]:destination:_files -/' \
+          '--in-place[replace the original paths and keep previous versions]' \
+          '--yes[confirm --in-place without typing replace]' \
+          '--from-home=[archived home to map into your home]:archived home:' \
+          '--overwrite[emergency root merge]' \
+          '--sudo[confirm the emergency root merge]' \
+          '1:snapshot:' \
+          '*:path:_files'
+        ;;
+      restores)
+        if (( CURRENT == 2 )); then
+          _alternative \
+            'commands:restores command:((undo\:"put the previous versions back" redo\:"apply an undone restore again" discard\:"delete the kept versions"))' \
+            'options:option:(--json --help)'
+        else
+          _arguments $help_opts '--json[print JSON]' '2:restore ID:'
+        fi
+        ;;
+      items)
+        if (( CURRENT == 2 )); then
+          _values 'items command' list plan restore
+          return
+        fi
+        case $words[2] in
+          list)
+            _arguments $help_opts '--json[print JSON]' '2::snapshot:'
+            ;;
+          plan)
+            _arguments $help_opts '--json[print JSON]' '2:snapshot:' '3:item:'
+            ;;
+          restore)
+            _arguments $help_opts '--yes[confirm without typing replace]' \
+              '--json[print JSON]' '2:snapshot:' '3:item:'
+            ;;
+          *)
+            _arguments $help_opts
+            ;;
+        esac
+        ;;
+      mount)
+        _arguments $help_opts '1:snapshot:' '2:mountpoint:_files -/'
+        ;;
+      umount)
+        _arguments $help_opts '1:mountpoint:_files -/'
+        ;;
+      diff)
+        _arguments $help_opts '--json[print JSON]' '1:first snapshot:' \
+          '2:second snapshot:' '3::path:'
+        ;;
+      prune)
+        _arguments $help_opts '--dry-run[show what would be pruned]'
+        ;;
+      check)
+        _arguments $help_opts '--verify-data[verify all archived data]'
+        ;;
+      rehearse)
+        _arguments $help_opts '--sample=[number of files]:files:' \
+          '--max-bytes=[upper bound of restored bytes]:bytes:' '--json[print JSON]'
+        ;;
+      index)
+        _arguments $help_opts '1:index command:(refresh compact)'
+        ;;
+      config)
+        if (( CURRENT == 2 )); then
+          _values 'config command' validate browse-descriptor
+        else
+          _arguments $help_opts '--system-profile=[system profile path]:file:_files'
+        fi
+        ;;
+      key)
+        if (( CURRENT == 2 )); then
+          _values 'key command' export
+        else
+          _arguments $help_opts '--to=[export destination]:file:_files'
+        fi
+        ;;
+      audit)
+        if (( CURRENT == 2 )); then
+          _values 'audit command' docker sources
+        elif [[ $words[2] == docker ]]; then
+          _arguments $help_opts '--json[print JSON]' '--running[only running containers]'
+        else
+          _arguments $help_opts '--json[print JSON]'
+        fi
+        ;;
+      recovery)
+        if (( CURRENT == 2 )); then
+          _values 'recovery command' bundle
+        elif (( CURRENT == 3 )); then
+          _values 'bundle command' create verify status
+        else
+          case $words[3] in
+            create)
+              _arguments $help_opts \
+                '*--recipients-file=[file with public recipients]:file:_files' \
+                '--out=[new bundle path]:file:_files'
+              ;;
+            verify)
+              _arguments $help_opts \
+                '--identity=[identity file that can decrypt the bundle]:file:_files' \
+                '--json[print JSON]' '3:bundle:_files'
+              ;;
+            status)
+              _arguments $help_opts '--json[print JSON]'
+              ;;
+          esac
+        fi
+        ;;
+      packages)
+        if (( CURRENT == 2 )); then
+          _values 'packages command' diff
+        else
+          _arguments $help_opts '--json[print JSON]' \
+            '--write[write a package script for review]' '2:snapshot:'
+        fi
+        ;;
+      help)
+        _describe -t commands 'boxup command' commands
+        ;;
+      *)
+        _arguments $help_opts
+        ;;
+    esac
     ;;
 esac

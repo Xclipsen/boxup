@@ -46,6 +46,8 @@ max_files = 500000
 max_bytes = 536870912000
 
 [index]
+# File-index import budget; journals and offline compaction need extra space.
+max_bytes = 2147483648
 path = "/var/lib/boxup-index/server/index.sqlite3"
 
 [schedule]

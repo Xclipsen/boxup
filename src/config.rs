@@ -163,6 +163,8 @@ pub struct RestoreConfig {
 #[serde(deny_unknown_fields)]
 pub struct IndexConfig {
     pub path: PathBuf,
+    #[serde(default = "default_index_max_bytes")]
+    pub max_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -182,12 +184,34 @@ pub enum ScheduleMode {
     Calendar,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Every channel reads its endpoint URL from a root-only file. `enabled` is the
+/// master switch: when it is false Boxup contacts no notification endpoint.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationsConfig {
     #[serde(default)]
     pub enabled: bool,
     pub discord_webhook_file: Option<PathBuf>,
+    /// HTTPS endpoint receiving a generic JSON job event (ntfy, Gotify, ...).
+    pub webhook_file: Option<PathBuf>,
+    /// HTTPS dead-man's-switch ping URL; `/fail` is appended after a failed backup.
+    pub healthcheck_file: Option<PathBuf>,
+    /// Also send generic webhook events for successful jobs, not only failures.
+    #[serde(default)]
+    pub notify_success: bool,
+}
+
+impl NotificationsConfig {
+    /// Configured endpoint files, whether or not notifications are enabled.
+    pub fn endpoint_files(&self) -> impl Iterator<Item = &PathBuf> {
+        [
+            &self.discord_webhook_file,
+            &self.webhook_file,
+            &self.healthcheck_file,
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -304,7 +328,12 @@ impl Config {
         );
         for source in &self.backup.sources {
             validate_absolute(source)?;
-            ensure!(source != Path::new("/"), "backup source / is not supported");
+            if source == Path::new("/") {
+                ensure!(
+                    self.backup.one_file_system,
+                    "backup source / requires one_file_system = true"
+                );
+            }
         }
         for value in &self.backup.excludes {
             validate_text("exclude", value)?;
@@ -338,6 +367,11 @@ impl Config {
         ensure!(
             self.retention.keep_monthly <= 240,
             "keep_monthly is unreasonable"
+        );
+        ensure!(
+            self.index.max_bytes >= 16 * 1024 * 1024
+                && self.index.max_bytes <= 1024 * 1024 * 1024 * 1024,
+            "index.max_bytes must be between 16 MiB and 1 TiB"
         );
         ensure!(
             self.restore.max_files > 0,
@@ -398,14 +432,7 @@ impl Config {
             (1..=8760).contains(&self.retention.require_backup_within_hours),
             "retention.require_backup_within_hours must be between 1 and 8760"
         );
-        if self.notifications.enabled {
-            let path = self
-                .notifications
-                .discord_webhook_file
-                .as_ref()
-                .context("notifications enabled without discord_webhook_file")?;
-            validate_absolute(path)?;
-        }
+        self.validate_notifications()?;
         if self.docker.enabled {
             let staging = self
                 .docker
@@ -471,6 +498,46 @@ impl Config {
                 "docker.service_paths contains too many entries"
             );
             validate_unique_paths("docker.service_paths", &self.docker.service_paths)?;
+        }
+        Ok(())
+    }
+
+    fn validate_notifications(&self) -> Result<()> {
+        let notifications = &self.notifications;
+        if notifications.enabled {
+            ensure!(
+                notifications.endpoint_files().next().is_some(),
+                "notifications enabled without discord_webhook_file, webhook_file, or healthcheck_file"
+            );
+            if let Some(path) = &notifications.discord_webhook_file {
+                validate_absolute(path)?;
+            }
+        }
+        ensure!(
+            !notifications.notify_success || notifications.webhook_file.is_some(),
+            "notifications.notify_success requires notifications.webhook_file"
+        );
+        let mut credentials = vec![
+            &self.repository.passphrase_file,
+            &self.repository.ssh_key,
+            &self.repository.known_hosts,
+        ];
+        credentials.extend(&self.repository.maintenance_ssh_key);
+        credentials.extend(&notifications.discord_webhook_file);
+        for (label, path) in [
+            ("notifications.webhook_file", &notifications.webhook_file),
+            (
+                "notifications.healthcheck_file",
+                &notifications.healthcheck_file,
+            ),
+        ] {
+            let Some(path) = path else { continue };
+            validate_absolute(path)?;
+            ensure!(
+                !credentials.contains(&path),
+                "{label} must be a separate file from other credentials"
+            );
+            credentials.push(path);
         }
         Ok(())
     }
@@ -557,6 +624,18 @@ impl Config {
                 "system webhook path must be /etc/boxup/HOST.discord-webhook"
             );
         }
+        if let Some(path) = &self.notifications.webhook_file {
+            ensure!(
+                path == &Path::new("/etc/boxup").join(format!("{host}.webhook")),
+                "system webhook_file path must be /etc/boxup/HOST.webhook"
+            );
+        }
+        if let Some(path) = &self.notifications.healthcheck_file {
+            ensure!(
+                path == &Path::new("/etc/boxup").join(format!("{host}.healthcheck")),
+                "system healthcheck_file path must be /etc/boxup/HOST.healthcheck"
+            );
+        }
         Ok(())
     }
 
@@ -594,6 +673,12 @@ impl Config {
         }
         expand(&mut self.index.path)?;
         if let Some(path) = &mut self.notifications.discord_webhook_file {
+            expand(path)?;
+        }
+        if let Some(path) = &mut self.notifications.webhook_file {
+            expand(path)?;
+        }
+        if let Some(path) = &mut self.notifications.healthcheck_file {
             expand(path)?;
         }
         if let Some(path) = &mut self.docker.staging_dir {
@@ -831,6 +916,10 @@ fn lexical_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
+pub fn default_index_max_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
+}
+
 fn default_true() -> bool {
     true
 }
@@ -931,6 +1020,7 @@ mod tests {
                 max_bytes: 1024,
             },
             index: IndexConfig {
+                max_bytes: crate::config::default_index_max_bytes(),
                 path: "/var/lib/boxup-index/index.sqlite3".into(),
             },
             schedule: ScheduleConfig {
@@ -941,6 +1031,7 @@ mod tests {
             notifications: NotificationsConfig {
                 enabled: false,
                 discord_webhook_file: None,
+                ..Default::default()
             },
             docker: DockerConfig {
                 enabled: false,
@@ -1002,10 +1093,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_root_and_slashdot_backup_sources() {
+    fn root_backup_requires_one_file_system_and_paths_remain_normalized() {
         let mut config = valid_config();
         config.backup.sources = vec!["/".into()];
+        config.validate().unwrap();
+        config.backup.one_file_system = false;
         assert!(config.validate().is_err());
+        config.backup.one_file_system = true;
         config.backup.sources = vec!["/home/./user".into()];
         assert!(config.validate().is_err());
         config.backup.sources = vec!["/home//user".into()];
@@ -1102,6 +1196,99 @@ mod tests {
                 .validate_system_profile(Path::new("/etc/boxup/desktop.toml"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn notification_channels_are_validated_without_changing_discord_rules() {
+        let mut config = valid_config();
+        config.notifications.enabled = true;
+        assert!(config.validate().is_err(), "enabled requires a channel");
+
+        config.notifications.discord_webhook_file =
+            Some("/etc/boxup/host_1.discord-webhook".into());
+        config.validate().unwrap();
+        config.notifications.discord_webhook_file = Some("relative".into());
+        assert!(config.validate().is_err());
+
+        let mut config = valid_config();
+        config.notifications.enabled = true;
+        config.notifications.webhook_file = Some("/etc/boxup/host_1.webhook".into());
+        config.validate().unwrap();
+        config.notifications.notify_success = true;
+        config.validate().unwrap();
+
+        let mut config = valid_config();
+        config.notifications.enabled = true;
+        config.notifications.healthcheck_file = Some("/etc/boxup/host_1.healthcheck".into());
+        config.validate().unwrap();
+
+        let mut config = valid_config();
+        config.notifications.notify_success = true;
+        assert!(config.validate().is_err(), "notify_success without webhook");
+
+        for path in [
+            "relative.webhook",
+            "/etc/boxup/../webhook",
+            "/etc/boxup//webhook",
+        ] {
+            let mut config = valid_config();
+            config.notifications.webhook_file = Some(path.into());
+            assert!(config.validate().is_err(), "{path}");
+            let mut config = valid_config();
+            config.notifications.healthcheck_file = Some(path.into());
+            assert!(config.validate().is_err(), "{path}");
+        }
+
+        let mut config = valid_config();
+        config.notifications.webhook_file = Some(config.repository.passphrase_file.clone());
+        assert!(
+            config.validate().is_err(),
+            "webhook may not reuse a credential"
+        );
+        let mut config = valid_config();
+        config.notifications.webhook_file = Some("/etc/boxup/shared".into());
+        config.notifications.healthcheck_file = Some("/etc/boxup/shared".into());
+        assert!(config.validate().is_err(), "channels need separate files");
+    }
+
+    #[test]
+    fn notification_keys_are_strict_toml_and_system_paths_are_fixed() {
+        let base = include_str!("../examples/desktop.toml");
+        let enabled = base.replace(
+            "[notifications]\nenabled = false",
+            "[notifications]\nenabled = true\nwebhook_file = \"/etc/boxup/desktop.webhook\"\nhealthcheck_file = \"/etc/boxup/desktop.healthcheck\"\nnotify_success = true",
+        );
+        assert_ne!(enabled, base);
+        let config: Config = toml::from_str(&enabled).unwrap();
+        config.validate().unwrap();
+        config
+            .validate_system_profile(Path::new("/etc/boxup/desktop.toml"))
+            .unwrap();
+        assert!(config.notifications.notify_success);
+
+        let unknown = base.replace(
+            "[notifications]\nenabled = false",
+            "[notifications]\nenabled = true\nwebhook_url = \"https://example.invalid/hook\"",
+        );
+        assert!(toml::from_str::<Config>(&unknown).is_err());
+
+        for (key, value) in [
+            ("webhook_file", "/etc/boxup/other.webhook"),
+            ("healthcheck_file", "/etc/boxup/desktop.webhook"),
+        ] {
+            let text = base.replace(
+                "[notifications]\nenabled = false",
+                &format!("[notifications]\nenabled = true\n{key} = \"{value}\""),
+            );
+            let config: Config = toml::from_str(&text).unwrap();
+            config.validate().unwrap();
+            assert!(
+                config
+                    .validate_system_profile(Path::new("/etc/boxup/desktop.toml"))
+                    .is_err(),
+                "{key}"
+            );
+        }
     }
 
     #[test]

@@ -14,6 +14,108 @@ use boxup::jobs::JobRunner;
 use boxup::{Backend, BorgBackend};
 use futures::TryStreamExt;
 
+#[test]
+fn compact_cli_is_offline_preserves_jobs_and_respects_active_writers() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("must-not-run");
+    write_executable(&script, "#!/bin/sh\nexit 99\n");
+    let config = fake_config(temp.path(), script);
+    let config_path = temp.path().join("config.toml");
+    fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    let index = Index::open(&config.index.path).unwrap();
+    let job = index.start_job("backup").unwrap();
+    index.finish_job(job, true, None).unwrap();
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_boxup"))
+            .arg("--config")
+            .arg(&config_path)
+            .args(["index", "compact"])
+            .output()
+            .unwrap()
+    };
+    let before = fs::read(&config.index.path).unwrap();
+    let lock =
+        boxup::jobs::LocalLock::acquire(&config.backup.state_dir, boxup::jobs::LockMode::Exclusive)
+            .unwrap();
+    let refused = run();
+    assert!(!refused.status.success());
+    assert_eq!(fs::read(&config.index.path).unwrap(), before);
+    drop(lock);
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stats: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stats["entries"], 0);
+    assert_eq!(
+        Index::open(&config.index.path)
+            .unwrap()
+            .last_success_job("backup")
+            .unwrap()
+            .unwrap()
+            .id,
+        job
+    );
+}
+
+#[test]
+fn ui_status_emits_structured_busy_errors_and_recovers_without_borg() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("must-not-run");
+    write_executable(&script, "#!/bin/sh\nexit 99\n");
+    let config = fake_config(temp.path(), script);
+    let config_path = temp.path().join("config.toml");
+    fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+    let index = Index::open(&config.index.path).unwrap();
+    let job = index.start_job("backup").unwrap();
+    index.finish_job(job, true, None).unwrap();
+    let writer = rusqlite::Connection::open(&config.index.path).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_boxup"))
+            .arg("--config")
+            .arg(&config_path)
+            .args(["ui", "status"])
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert!(!output.status.success());
+    assert!(output.stderr.is_empty());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["error"]["code"], "cache_busy");
+    writer.execute_batch("ROLLBACK").unwrap();
+    let output = run();
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["data"]["health"], "healthy");
+    assert_eq!(response["data"]["latest_backup_attempt"]["id"], job);
+}
+
+#[tokio::test]
+async fn due_backup_rechecks_success_after_waiting_for_an_active_writer() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("must-not-run");
+    write_executable(&script, "#!/bin/sh\nexit 99\n");
+    let config = fake_config(temp.path(), script);
+    let index = Index::open(&config.index.path).unwrap();
+    let backend = BorgBackend::new(&config);
+    let first =
+        boxup::jobs::LocalLock::acquire(&config.backup.state_dir, boxup::jobs::LockMode::Exclusive)
+            .unwrap();
+    let job = index.start_job("backup").unwrap();
+    let runner = JobRunner::new(&config, &backend, &index);
+    let (result, ()) = tokio::join!(runner.backup_if_due(), async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        index.finish_job(job, true, None).unwrap();
+        drop(first);
+    });
+    assert!(result.unwrap().is_none());
+    assert_eq!(index.recent_jobs(10).unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn passes_secret_only_through_fd_and_builds_strict_environment() {
     let temp = tempfile::tempdir().unwrap();
@@ -201,7 +303,11 @@ case "${1:-}:${2:-}" in
   list:--json) printf '%s\n' '__REPOSITORY_LIST__' ;;
   info:--json) printf '%s\n' '__REPOSITORY_LIST__' ;;
   list:--json-lines)
-    printf '%s\n' '{"path":"etc/hosts","type":"file","size":128}'
+    position=0
+    while [ "$position" -le 1000 ]; do
+      printf '{"path":"files/%s","type":"file","size":128}\n' "$position"
+      position=$((position + 1))
+    done
     printf '%s\n' 'repository warning' >&2
     exit 100
     ;;
@@ -220,6 +326,64 @@ esac
     assert!(index.refresh(&backend).await.is_err());
     assert!(index.snapshots().unwrap().is_empty());
     assert!(!index.status().unwrap().complete);
+}
+
+#[tokio::test]
+async fn interrupted_refresh_keeps_completed_archives_for_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("fake-borg");
+    let first_calls = temp.path().join("first-calls");
+    let fail_once = temp.path().join("fail-once");
+    let repository = include_str!("fixtures/repository-list.json").replace(
+        "    }\n  ]",
+        "    },\n    {\n      \"id\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\n      \"name\": \"test-20260722T050000Z-2\",\n      \"start\": \"2026-07-22T05:00:00.123456\",\n      \"end\": \"2026-07-22T05:01:00.654321\",\n      \"hostname\": \"test\",\n      \"username\": \"root\"\n    }\n  ]",
+    );
+    let source = r#"#!/bin/sh
+set -eu
+cat >/dev/null
+case "${1:-}:${2:-}" in
+  info:--json|list:--json) printf '%s\n' '__REPOSITORY_LIST__' ;;
+  list:--json-lines)
+    archive=
+    for argument in "$@"; do
+      case "$argument" in ::*) archive=${argument#::} ;; esac
+    done
+    case "$archive" in
+      test-20260722T040000Z-1)
+        printf x >>'__FIRST_CALLS__'
+        printf '%s\n' '{"path":"first","type":"file","size":1}'
+        ;;
+      test-20260722T050000Z-2)
+        if [ ! -e '__FAIL_ONCE__' ]; then
+          : >'__FAIL_ONCE__'
+          printf '%s\n' 'repository warning' >&2
+          exit 100
+        fi
+        printf '%s\n' '{"path":"second","type":"file","size":1}'
+        ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  *) exit 2 ;;
+esac
+"#
+    .replace("__REPOSITORY_LIST__", &repository)
+    .replace("__FIRST_CALLS__", &first_calls.display().to_string())
+    .replace("__FAIL_ONCE__", &fail_once.display().to_string());
+    write_executable(&script, &source);
+    let config = fake_config(temp.path(), script);
+    let backend = BorgBackend::new(&config);
+    let index = Index::open(&config.index.path).unwrap();
+
+    assert!(index.refresh(&backend).await.is_err());
+    assert!(!index.status().unwrap().complete);
+    assert_eq!(index.snapshots().unwrap().len(), 1);
+
+    let resumed = index.refresh(&backend).await.unwrap();
+    assert_eq!((resumed.archives_added, resumed.files_added), (1, 1));
+    assert_eq!(fs::read_to_string(first_calls).unwrap(), "x");
+    assert!(index.status().unwrap().complete);
+    assert_eq!(index.snapshots().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -416,6 +580,53 @@ esac
             .is_none()
     );
     assert_eq!(index.recent_jobs(10).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_pause_stops_a_running_due_backup_and_skips_the_next_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("fake-borg");
+    let started = temp.path().join("create-started");
+    write_executable(
+        &script,
+        &r#"#!/bin/sh
+set -eu
+cat >/dev/null
+trap 'exit 130' INT TERM
+case "${1:-}:${2:-}" in
+  create:--json) : >'__STARTED__'; while :; do sleep 1; done ;;
+  info:--json) printf '%s\n' '__REPOSITORY_LIST__' ;;
+  *) exit 2 ;;
+esac
+"#
+        .replace("__STARTED__", &started.display().to_string())
+        .replace(
+            "__REPOSITORY_LIST__",
+            include_str!("fixtures/repository-list.json"),
+        ),
+    );
+    let config = fake_config(temp.path(), script);
+    fs::create_dir(temp.path().join("source")).unwrap();
+    let backend = BorgBackend::new(&config);
+    let index = Index::open(&config.index.path).unwrap();
+    let runner = JobRunner::new(&config, &backend, &index);
+
+    let (result, ()) = tokio::join!(runner.backup_if_due(), async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        boxup::pause::set_pause(&config.backup.state_dir, 30).unwrap();
+    });
+    let error = result.unwrap_err();
+    assert!(boxup::pause::is_paused(&error), "{error:#}");
+    // Stopped on purpose: no failed attempt remains in the history.
+    assert!(index.recent_jobs(10).unwrap().is_empty());
+
+    // While the pause lasts, the scheduled run skips without starting Borg.
+    fs::remove_file(&started).unwrap();
+    assert!(runner.backup_if_due().await.unwrap().is_none());
+    assert!(!started.exists());
+    assert!(index.recent_jobs(10).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -742,10 +953,19 @@ async fn optional_real_borg_uses_only_a_temporary_local_repository() {
 }
 
 fn write_executable(path: &std::path::Path, content: &str) {
-    fs::write(path, content).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o700);
-    fs::set_permissions(path, permissions).unwrap();
+    // A separate process writes the executable: a write descriptor held here
+    // could be inherited by a child another test forks concurrently and make
+    // the exec fail with ETXTBSY.
+    let source = path.with_extension(format!("source-{}", std::process::id()));
+    fs::write(&source, content).unwrap();
+    let status = std::process::Command::new("/usr/bin/install")
+        .args(["-m", "0700"])
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::remove_file(source).unwrap();
 }
 
 fn fake_config(root: &std::path::Path, borg_path: PathBuf) -> Config {
@@ -790,6 +1010,7 @@ fn fake_config(root: &std::path::Path, borg_path: PathBuf) -> Config {
             max_bytes: 1_000_000,
         },
         index: IndexConfig {
+            max_bytes: boxup::config::default_index_max_bytes(),
             path: root.join("index.sqlite3"),
         },
         schedule: ScheduleConfig {
@@ -800,6 +1021,7 @@ fn fake_config(root: &std::path::Path, borg_path: PathBuf) -> Config {
         notifications: NotificationsConfig {
             enabled: false,
             discord_webhook_file: None,
+            ..Default::default()
         },
         docker: DockerConfig {
             enabled: false,
@@ -822,4 +1044,99 @@ fn set_private(path: &std::path::Path) {
     let mut permissions = fs::metadata(path).unwrap().permissions();
     permissions.set_mode(0o600);
     fs::set_permissions(path, permissions).unwrap();
+}
+
+#[tokio::test]
+async fn background_refresh_skips_unchanged_local_archive_without_borg() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("must-not-run");
+    write_executable(&script, "#!/bin/sh\nexit 99\n");
+    let config = fake_config(temp.path(), script);
+    fs::create_dir_all(&config.backup.state_dir).unwrap();
+    let index = Index::open(&config.index.path).unwrap();
+    let connection = rusqlite::Connection::open(&config.index.path).unwrap();
+    let archive = "test-20260722T040000Z-1";
+    connection.execute("INSERT INTO archives(borg_id,name,start,complete) VALUES(?1,?2,'2026-07-22T04:00:00Z',1)", rusqlite::params!["b".repeat(64), archive]).unwrap();
+    connection.execute("UPDATE index_meta SET repository_id=?1,repository_location=?2,refresh_generation=1,refreshed_at='2026-01-01T00:00:00Z',complete=1", rusqlite::params!["a".repeat(64),config.repository.location]).unwrap();
+    fs::write(config.backup.state_dir.join("last-success.json"), serde_json::to_vec(&serde_json::json!({
+        "version":2,"host":"test","archive":archive,"archive_id":"b".repeat(64),"completed_at":boxup::domain::utc_now()
+    })).unwrap()).unwrap();
+    let backend = BorgBackend::new(&config);
+    let runner = JobRunner::new(&config, &backend, &index);
+    assert!(!runner.background_index_needed().unwrap());
+    assert!(runner.refresh_index_if_needed().await.unwrap().is_none());
+    assert!(index.recent_jobs(10).unwrap().is_empty());
+    connection
+        .execute("UPDATE archives SET borg_id=?1", ["c".repeat(64)])
+        .unwrap();
+    assert!(runner.background_index_needed().unwrap());
+    connection
+        .execute("UPDATE index_meta SET complete=0", [])
+        .unwrap();
+    assert!(runner.background_index_needed().unwrap());
+}
+
+#[tokio::test]
+async fn index_budget_rolls_back_partial_archive_and_preserves_completed_archive_and_jobs() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("fake-borg");
+    let mut repository: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/repository-list.json")).unwrap();
+    let mut large = repository["archives"][0].clone();
+    large["name"] = "test-large".into();
+    large["id"] = "c".repeat(64).into();
+    repository["archives"].as_array_mut().unwrap().push(large);
+    let source = r#"#!/bin/sh
+set -eu
+cat >/dev/null
+case "$1:$2" in
+  info:--json|list:--json) printf '%s\n' '__REPOSITORY__' ;;
+  list:--json-lines)
+    case "$3" in
+      ::test-large) awk 'BEGIN { for (i=0;i<1024;i++) s=s "x"; for (i=0;i<10000;i++) printf "{\"path\":\"dir/%s%d\",\"type\":\"-\",\"size\":1}\n", s,i }' ;;
+      *) printf '%s\n' '__ARCHIVE__' ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+"#.replace("__REPOSITORY__", &repository.to_string()).replace("__ARCHIVE__", include_str!("fixtures/archive-list.jsonl"));
+    write_executable(&script, &source);
+    let config = fake_config(temp.path(), script);
+    let budget = 16 * 1024 * 1024;
+    let index = Index::open_with_limit(&config.index.path, budget).unwrap();
+    let backend = BorgBackend::new(&config);
+    assert!(index.refresh(&backend).await.is_err());
+    assert!(!index.status().unwrap().complete);
+    assert_eq!(index.snapshots().unwrap().len(), 1);
+    assert!(
+        !index
+            .list_files("test-20260722T040000Z-1", None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(fs::metadata(&config.index.path).unwrap().len() <= budget);
+    let job = index.start_job("backup").unwrap();
+    index.finish_job(job, true, None).unwrap();
+    assert!(index.last_success("backup").unwrap().is_some());
+    let connection = rusqlite::Connection::open(&config.index.path).unwrap();
+    // Every span ends at an existing archive, and no version outlives its spans.
+    assert_eq!(connection.query_row("SELECT count(*) FROM spans s WHERE NOT EXISTS (SELECT 1 FROM archives a WHERE a.id=s.first_archive) OR NOT EXISTS (SELECT 1 FROM archives a WHERE a.id=s.last_archive)", [], |r| r.get::<_,u64>(0)).unwrap(), 0);
+    assert_eq!(connection.query_row("SELECT count(*) FROM versions v WHERE NOT EXISTS (SELECT 1 FROM spans s WHERE s.version_id=v.id)", [], |r| r.get::<_,u64>(0)).unwrap(), 0);
+    drop(connection);
+    // Reuse freed pages at the same byte budget without requiring a VACUUM.
+    let smaller = r#"#!/bin/sh
+set -eu
+cat >/dev/null
+case "$1:$2" in
+  info:--json|list:--json) printf '%s\n' '__REPOSITORY__' ;;
+  list:--json-lines) printf '%s\n' '__ARCHIVE__' ;;
+  *) exit 2 ;;
+esac
+"#
+    .replace("__REPOSITORY__", &repository.to_string())
+    .replace("__ARCHIVE__", include_str!("fixtures/archive-list.jsonl"));
+    write_executable(&config.repository.borg_path, &smaller);
+    let refreshed = index.refresh(&backend).await.unwrap();
+    assert_eq!(refreshed.archives_added, 1);
+    assert!(index.status().unwrap().complete);
+    assert!(fs::metadata(&config.index.path).unwrap().len() <= budget);
 }
