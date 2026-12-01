@@ -162,6 +162,7 @@ async fn hello_reports_scope_home_and_all_actions() {
             "search",
             "versions",
             "preview",
+            "pause_set",
         ] {
             assert!(capabilities.iter().any(|capability| capability == action));
         }
@@ -228,6 +229,69 @@ async fn status_and_jobs_use_only_fixed_units() {
         *fixture.system.started.lock().unwrap(),
         ["boxup-backup-now@test.service", "boxup-index@test.service"]
     );
+}
+
+#[tokio::test]
+async fn sessions_may_pause_for_a_bounded_while_and_resume() {
+    let mut fixture = Fixture::new();
+    fixture.system.enabled = vec!["boxup-backup-desktop@test.timer".into()];
+    fs::create_dir_all(&fixture.config.backup.state_dir).unwrap();
+    let archive = FakeArchive::new();
+    let session = fixture.session();
+    for minutes in [721, 100_000] {
+        assert_eq!(
+            error_code(
+                &session,
+                &archive,
+                json!({"action": "pause_set", "minutes": minutes})
+            )
+            .await,
+            "invalid_request"
+        );
+    }
+    let paused = data(
+        &session,
+        &archive,
+        "pause",
+        json!({"action": "pause_set", "minutes": 30}),
+    )
+    .await;
+    let until = paused["paused_until"].as_str().unwrap().to_owned();
+    let status = data(&session, &archive, "status", json!({"action": "status"})).await;
+    assert_eq!(status["paused_until"], until.as_str());
+    // Pausing starts and stops no unit: running jobs stop themselves.
+    assert!(fixture.system.started.lock().unwrap().is_empty());
+
+    let resumed = data(
+        &session,
+        &archive,
+        "resume",
+        json!({"action": "pause_set", "minutes": 0}),
+    )
+    .await;
+    assert_eq!(resumed, json!({"paused_until": null, "catch_up": true}));
+    let status = data(&session, &archive, "status", json!({"action": "status"})).await;
+    assert_eq!(status["paused_until"], Value::Null);
+    assert_eq!(
+        *fixture.system.started.lock().unwrap(),
+        ["boxup-backup-due@test.service"]
+    );
+}
+
+#[tokio::test]
+async fn resuming_without_automation_starts_nothing() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.config.backup.state_dir).unwrap();
+    let archive = FakeArchive::new();
+    let resumed = data(
+        &fixture.admin(0),
+        &archive,
+        "resume",
+        json!({"action": "pause_set", "minutes": 0}),
+    )
+    .await;
+    assert_eq!(resumed["catch_up"], false);
+    assert!(fixture.system.started.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -34,6 +34,7 @@ use crate::domain::{
     BackupPhase, BackupProgress, BackupResult, CreateProgress, CreateRequest, Snapshot, utc_now,
 };
 use crate::index::{Index, RefreshStats};
+use crate::pause::{PAUSE_FILE, PauseWatch, Paused, paused_until};
 
 pub struct JobRunner<'a, B: Backend + ?Sized> {
     config: &'a Config,
@@ -86,14 +87,17 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         F: Fn(BackupProgress) + Send + Sync,
     {
         let _lock = LocalLock::acquire(&self.config.backup.state_dir, LockMode::Exclusive)?;
-        self.backup_locked(progress, cancel).await
+        self.backup_locked(progress, cancel, None).await
     }
 
     /// Durable service jobs wait their turn without starting a second writer.
+    /// A pause that begins while the job runs stops it cleanly with
+    /// [`crate::pause::Paused`].
     pub async fn backup_when_idle(&self) -> Result<BackupResult> {
         let _lock = self.wait_for_repository().await?;
-        let (_cancel, receiver) = tokio::sync::watch::channel(false);
-        self.backup_locked(|_| {}, receiver).await
+        let pause = PauseWatch::start(&self.config.backup.state_dir);
+        self.backup_locked(|_| {}, pause.receiver(), Some(&pause))
+            .await
     }
 
     async fn wait_for_repository(&self) -> Result<LocalLock> {
@@ -109,6 +113,7 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         &self,
         progress: F,
         mut cancel: tokio::sync::watch::Receiver<bool>,
+        pause: Option<&PauseWatch>,
     ) -> Result<BackupResult>
     where
         F: Fn(BackupProgress) + Send + Sync,
@@ -118,6 +123,16 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         let mut reporter = ProgressReporter::new(self.index, job, estimate, &progress);
         reporter.report_phase(BackupPhase::Preparing);
         let mut result = self.backup_inner(&mut reporter, &mut cancel).await;
+        if result.is_err()
+            && let Some(paused) = pause.and_then(PauseWatch::paused)
+        {
+            // Interrupted on purpose, not failed: forget the attempt instead
+            // of reporting a failure, so the next run after the pause
+            // simply starts again.
+            self.index.discard_running_job(job)?;
+            tracing::info!("backup stopped cleanly because {paused}");
+            return Err(paused.into());
+        }
         if let Ok(backup) = &result {
             if let Err(error) = self.index.set_job_archive(
                 job,
@@ -164,21 +179,29 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         result
     }
 
+    /// Scheduled backup: skips while Boxup is paused and stops cleanly with
+    /// [`crate::pause::Paused`] when a pause begins during it.
     pub async fn backup_if_due(&self) -> Result<Option<BackupResult>> {
         let _lock = self.wait_for_repository().await?;
+        let pause = PauseWatch::start(&self.config.backup.state_dir);
+        if let Some(until) = paused_until(&self.config.backup.state_dir) {
+            tracing::info!("scheduled backup skipped: Boxup is paused until {until}");
+            return Ok(None);
+        }
         if let Some(last) = self.index.last_success("backup")? {
             if utc_now() - last < Duration::hours(self.config.schedule.due_hours as i64) {
                 tracing::info!("backup is not due");
                 return Ok(None);
             }
         }
-        let (_cancel, receiver) = tokio::sync::watch::channel(false);
-        self.backup_locked(|_| {}, receiver).await.map(Some)
+        self.backup_locked(|_| {}, pause.receiver(), Some(&pause))
+            .await
+            .map(Some)
     }
 
     pub async fn refresh_index(&self) -> Result<RefreshStats> {
         let _lock = LocalLock::acquire(&self.config.backup.state_dir, LockMode::Exclusive)?;
-        self.refresh_index_locked().await
+        self.refresh_index_locked(None).await
     }
 
     /// Cache-only decision for scheduled work, never an authority for repository writes.
@@ -200,8 +223,15 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
             .any(|snapshot| snapshot.name == stamp.archive && snapshot.id == stamp.archive_id))
     }
 
+    /// Scheduled refresh: skips while Boxup is paused and stops cleanly with
+    /// [`crate::pause::Paused`] when a pause begins during it.
     pub async fn refresh_index_if_needed(&self) -> Result<Option<RefreshStats>> {
         let _lock = self.wait_for_repository().await?;
+        let pause = PauseWatch::start(&self.config.backup.state_dir);
+        if let Some(until) = paused_until(&self.config.backup.state_dir) {
+            tracing::info!("scheduled index refresh skipped: Boxup is paused until {until}");
+            return Ok(None);
+        }
         if !self.background_index_needed()? {
             return Ok(None);
         }
@@ -210,22 +240,37 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         if !self.index.needs_storage_upgrade()? {
             self.backend.preflight().await?;
         }
-        self.refresh_index_locked().await.map(Some)
+        self.refresh_index_locked(Some(&pause)).await.map(Some)
     }
 
     pub async fn refresh_index_when_idle(&self) -> Result<RefreshStats> {
         let _lock = self.wait_for_repository().await?;
-        self.refresh_index_locked().await
+        let pause = PauseWatch::start(&self.config.backup.state_dir);
+        self.refresh_index_locked(Some(&pause)).await
     }
 
-    async fn refresh_index_locked(&self) -> Result<RefreshStats> {
+    async fn refresh_index_locked(&self, pause: Option<&PauseWatch>) -> Result<RefreshStats> {
         let job = self.index.start_job("index")?;
-        let result = bounded_operation(
+        let refresh = bounded_operation(
             "index refresh",
             INDEX_JOB_TIMEOUT,
             self.index.refresh(self.backend),
-        )
-        .await;
+        );
+        let result = match pause {
+            // The index survives an interrupted refresh: the next one removes
+            // incomplete archives and continues. Dropping the refresh stops
+            // its Borg listing.
+            Some(pause) => tokio::select! {
+                result = refresh => result,
+                () = pause.wait() => {
+                    let paused = pause.paused().unwrap_or(Paused { until: utc_now() });
+                    self.index.discard_running_job(job)?;
+                    tracing::info!("index refresh stopped because {paused}");
+                    return Err(paused.into());
+                }
+            },
+            None => refresh.await,
+        };
         self.record_result(job, "index", &result, None).await?;
         result
     }
@@ -371,6 +416,7 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
             (&self.config.backup.state_dir.join(LEGACY_LOCK_FILE), false),
             (&self.config.backup.state_dir.join(INTENT_LOCK_FILE), false),
             (&self.config.backup.state_dir.join(ACTIVITY_FILE), false),
+            (&self.config.backup.state_dir.join(PAUSE_FILE), false),
             (
                 &self.config.backup.state_dir.join(AUTOMATION_LOCK_FILE),
                 false,

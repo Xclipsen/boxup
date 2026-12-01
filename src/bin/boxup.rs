@@ -62,6 +62,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Defer background backups and index refreshes for a while, e.g. during
+    /// a game; running ones stop cleanly. The pause ends by itself.
+    Pause {
+        /// Length of the pause in minutes, 1-720; renew it for a longer one.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=720))]
+        minutes: u32,
+    },
+    /// End a pause; a backup that became due starts at once.
+    Resume,
     /// Stable, cache-only machine interface for desktop integrations.
     Ui {
         #[command(subcommand)]
@@ -562,6 +571,8 @@ async fn run(mut cli: Cli) -> Result<()> {
         | Commands::Doctor { .. }
         | Commands::Config { .. }
         | Commands::Automation { .. }
+        | Commands::Pause { .. }
+        | Commands::Resume
         | Commands::Restores(_)
         | Commands::Recovery { .. }
         | Commands::Packages { .. }
@@ -602,6 +613,22 @@ async fn run(mut cli: Cli) -> Result<()> {
         }
         Commands::Automation { command } => {
             run_automation(&config.host.id, command).await?;
+        }
+        Commands::Pause { minutes } => {
+            let mut channel = RestoreChannel::Local {
+                config: &config,
+                backend: &backend,
+                scope: local_scope()?,
+            };
+            run_pause(&mut channel, minutes).await?;
+        }
+        Commands::Resume => {
+            let mut channel = RestoreChannel::Local {
+                config: &config,
+                backend: &backend,
+                scope: local_scope()?,
+            };
+            run_pause(&mut channel, 0).await?;
         }
         Commands::Init => {
             privilege_notice("init", &cli.config);
@@ -920,6 +947,14 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
     if let Commands::Automation { command } = &command {
         return run_automation(&browse.host, *command).await;
     }
+    if let Commands::Pause { .. } | Commands::Resume = &command {
+        let minutes = match &command {
+            Commands::Pause { minutes } => *minutes,
+            _ => 0,
+        };
+        let mut channel = RestoreChannel::Broker(BrokerRoute::new(&browse.system_profile)?);
+        return run_pause(&mut channel, minutes).await;
+    }
     if matches!(&command, Commands::Backup { .. }) {
         let snapshot = invoke_root_backup(&browse.system_profile).await?;
         println!("{}", snapshot.name);
@@ -1062,12 +1097,15 @@ async fn run_browse(command: Commands, browse: BrowseConfig) -> Result<()> {
             invoke_root_operation(&browse.system_profile, RootOperation::rehearse(args)).await?;
         }
         Commands::Automation { .. } => unreachable!("automation is handled before index access"),
+        Commands::Pause { .. } | Commands::Resume => {
+            unreachable!("pause and resume are handled before index access")
+        }
         Commands::Setup => unreachable!("setup is handled before browse profile discovery"),
         Commands::Recovery { .. } | Commands::Packages { .. } => {
             unreachable!("recovery and package commands are handled before profile loading")
         }
         _ => bail!(
-            "--browse-config supports only backup, automation, status, ui, snapshots, ls, search, versions, index refresh and compact, rehearse, doctor, audit sources, restore without --to, restores, and items"
+            "--browse-config supports only backup, automation, pause, resume, status, ui, snapshots, ls, search, versions, index refresh and compact, rehearse, doctor, audit sources, restore without --to, restores, and items"
         ),
     }
     Ok(())
@@ -1703,6 +1741,8 @@ fn supports_auto_browse(command: &Commands) -> bool {
             command,
             Commands::Backup { .. }
                 | Commands::Automation { .. }
+                | Commands::Pause { .. }
+                | Commands::Resume
                 | Commands::Status { .. }
                 | Commands::Ui { .. }
                 | Commands::Snapshots { .. }
@@ -2645,6 +2685,25 @@ async fn channel_call(
                 .context("the restore returned no data")
         }
     }
+}
+
+/// `boxup pause` (minutes > 0) and `boxup resume` (0): one `pause_set`
+/// request, which the passwordless session broker accepts.
+async fn run_pause(channel: &mut RestoreChannel<'_>, minutes: u32) -> Result<()> {
+    let data = channel_call(
+        channel,
+        json!({"action": "pause_set", "minutes": minutes}),
+        true,
+    )
+    .await?;
+    match data.get("paused_until").and_then(Value::as_str) {
+        Some(until) => println!("Boxup is paused until {until}."),
+        None if data.get("catch_up") == Some(&Value::Bool(true)) => {
+            println!("Boxup resumed; a backup that became due starts now.")
+        }
+        None => println!("Boxup resumed."),
+    }
+    Ok(())
 }
 
 /// `$HOME` in the canonical form the brokers require.

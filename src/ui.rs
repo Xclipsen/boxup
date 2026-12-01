@@ -44,6 +44,8 @@ pub struct UiStatus {
     pub jobs: Vec<JobRecord>,
     pub automatic_backups: bool,
     pub background_indexing: bool,
+    /// End of the pause in effect, if Boxup is paused.
+    pub paused_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +120,11 @@ pub enum UiAction {
     IndexRefreshStart,
     AutomationSet {
         enabled: bool,
+    },
+    /// Defer background work for `minutes` (at most a bounded while), or
+    /// end the pause with `0`. See [`crate::pause`].
+    PauseSet {
+        minutes: u32,
     },
     /// Publish a new copy below the bound home's `Restored/Boxup/HOST`.
     RestoreCopy {
@@ -221,6 +228,7 @@ impl UiAction {
             Self::BackupStart => "backup_start",
             Self::IndexRefreshStart => "index_refresh_start",
             Self::AutomationSet { .. } => "automation_set",
+            Self::PauseSet { .. } => "pause_set",
             Self::RestoreCopy { .. } => "restore_copy",
             Self::RestorePlan { .. } => "restore_plan",
             Self::RestoreReplace { .. } => "restore_replace",
@@ -381,6 +389,7 @@ pub fn load_ui_status(
         jobs,
         automatic_backups,
         background_indexing,
+        paused_until: crate::pause::paused_until(state_dir),
     })
 }
 

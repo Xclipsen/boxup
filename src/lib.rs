@@ -11,6 +11,7 @@ pub mod index;
 pub mod items;
 pub mod jobs;
 pub mod packages;
+pub mod pause;
 pub mod recovery;
 pub mod rehearsal;
 pub mod restore;

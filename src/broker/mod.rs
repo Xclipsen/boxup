@@ -57,7 +57,7 @@ pub const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
 
 /// Actions implemented by this broker, in protocol order. Both scopes accept
 /// all of them; the session scope additionally confines their parameters.
-const ACTIONS: [&str; 20] = [
+const ACTIONS: [&str; 21] = [
     "hello",
     "status",
     "snapshots",
@@ -65,6 +65,7 @@ const ACTIONS: [&str; 20] = [
     "backup_start",
     "index_refresh_start",
     "automation_set",
+    "pause_set",
     "restore_copy",
     "restore_plan",
     "restore_replace",
@@ -470,6 +471,32 @@ impl<'a> Broker<'a> {
                 };
                 self.system.set_automation(host, change)?;
                 json!({"enabled": enabled})
+            }
+            // Unlike disabling automation, a pause always ends by itself, so
+            // the session may set one. Running jobs notice it and stop.
+            UiAction::PauseSet { minutes: 0 } => {
+                crate::pause::clear_pause(&config.backup.state_dir)?;
+                // Catch up at once on what the pause deferred; a backup that
+                // is not due ends quietly, and its success queues the index.
+                let catch_up = self
+                    .system
+                    .unit_enabled(&format!("boxup-backup-desktop@{host}.timer"))
+                    || self
+                        .system
+                        .unit_enabled(&format!("boxup-backup-server@{host}.timer"));
+                if catch_up {
+                    self.system
+                        .start_unit(&format!("boxup-backup-due@{host}.service"))?;
+                }
+                json!({"paused_until": null, "catch_up": catch_up})
+            }
+            UiAction::PauseSet { minutes } => {
+                ensure!(
+                    minutes <= crate::pause::MAX_PAUSE_MINUTES,
+                    UiRefusal::InvalidRequest("a pause lasts at most 720 minutes")
+                );
+                let until = crate::pause::set_pause(&config.backup.state_dir, minutes)?;
+                json!({"paused_until": until})
             }
             UiAction::RestoreCopy {
                 snapshot,

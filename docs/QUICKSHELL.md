@@ -75,6 +75,7 @@ Call `hello` once per host and broker and keep its `scope`, `home` and
 | Item view | `items`, `item_plan`, `item_restore` |
 | Search and version history | `search`, `versions` |
 | File preview | `preview` |
+| Pause background work | `pause_set` |
 
 A broker from an older Boxup version omits newer actions; treat
 `unsupported_action` like a missing capability. Use `can_undo`, `can_redo` and

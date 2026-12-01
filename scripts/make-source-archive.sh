@@ -123,6 +123,7 @@ src/jobs.rs
 src/lib.rs
 src/packages.rs
 src/packages/tests.rs
+src/pause.rs
 src/pipe.rs
 src/recovery.rs
 src/recovery/fake_backend.rs

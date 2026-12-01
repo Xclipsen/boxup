@@ -81,6 +81,7 @@ errno). Clients must reject responses with an unknown `protocol` major version.
 | `backup_start`, `index_refresh_start` | yes | yes |
 | `automation_set` `enabled: true` | yes | yes, unless an administrator disabled automation: `admin_required` |
 | `automation_set` `enabled: false` | yes | `admin_required` |
+| `pause_set` | yes | yes |
 | `restore_copy`, `restore_plan`, `restore_replace` | any permitted path | paths strictly below the caller's home, otherwise `admin_required` |
 | `restore_copy` of archived files owned by another UID | yes | `admin_required` |
 | `restore_plan`, `restore_replace` with `from_home` | yes | `admin_required` |
@@ -114,7 +115,7 @@ authentication.
 {"boxup_version": "0.3.1", "protocol": 1, "host": "desktop", "scope": "session",
  "home": "/home/alice",
  "capabilities": ["hello", "status", "snapshots", "browse", "backup_start",
-   "index_refresh_start", "automation_set", "restore_copy", "restore_plan",
+   "index_refresh_start", "automation_set", "pause_set", "restore_copy", "restore_plan",
    "restore_replace", "restores", "restore_undo", "restore_redo", "restore_discard",
    "items", "item_plan", "item_restore", "search", "versions", "preview"]}
 ```
@@ -132,7 +133,8 @@ Cached status without Borg access: `host`, `health` (`healthy`, `running`,
 (schema version, refresh time, completeness and database sizes; the repository
 location is removed), `index_usable`, `operation_active`,
 `estimated_backup_seconds`, `latest_backup_attempt`, `running_jobs`, `jobs`,
-`automatic_backups` and `background_indexing`.
+`automatic_backups`, `background_indexing` and `paused_until` (the end of the
+pause in effect, otherwise `null`; see `pause_set`).
 
 `operation_active` is true while an exclusive operation, such as a backup,
 index refresh, maintenance or repository check, holds the repository lock;
@@ -192,6 +194,38 @@ administrator can turn automation back on. Every helper run holds the root-only
 lock `/var/lib/boxup/HOST/automation.lock` from start to end and the session
 check happens under it, so a session enable can neither remove the marker of a
 concurrent disable nor roll its timers back.
+
+### `pause_set`
+
+```json
+{"protocol": 1, "request_id": "p1", "action": "pause_set", "minutes": 60}
+```
+
+Defers background work for `minutes` (1-720), for example while a game runs,
+and answers `{"paused_until": "2026-12-01T11:00:00Z"}`. A pause replaces any
+earlier one and always ends by itself, so the session may set it; a client that
+wants a longer pause renews it before it ends. While it lasts:
+
+- scheduled `boxup-backup-due@HOST` and `boxup-index-due@HOST` runs skip
+  quietly and exit successfully;
+- backup and index jobs that were already running when it began notice it
+  within a few seconds and stop cleanly: Borg is interrupted as on cancellation,
+  and the attempt is removed from the job history instead of being reported as
+  a failure;
+- a backup or index refresh started explicitly during the pause, with
+  `backup_start`, `index_refresh_start` or the CLI, runs, and renewing the pause
+  does not stop it.
+
+`"minutes": 0` ends the pause and answers
+`{"paused_until": null, "catch_up": true}`. When automatic backups are enabled,
+it queues `boxup-backup-due@HOST.service` at once (`catch_up`), which backs up
+only if a backup is due and then refreshes the index. A pause that simply
+expires is caught up by the next timer run.
+
+The pause is the mode-0644 file `/var/lib/boxup/HOST/paused-until`, holding
+only the RFC 3339 deadline, so the desktop user's `boxup ui status` reports it
+too. A marker that is unreadable, malformed or more than 720 minutes away
+counts as no pause.
 
 ### `restore_copy`
 

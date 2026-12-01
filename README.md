@@ -479,6 +479,26 @@ While a job waits, new restores, plans and previews report a busy repository
 instead of overtaking it. Manual foreground backups still report a busy
 repository immediately.
 
+### Pause Background Work
+
+Pause Boxup while a game or another demanding task runs, and resume it
+afterwards:
+
+```sh
+boxup pause --minutes 120
+boxup resume
+```
+
+Neither needs a password: the desktop session may defer backups, but never
+switch them off. A pause lasts at most 720 minutes and then ends by itself;
+renew it for longer. While it lasts, scheduled backups and index refreshes skip
+quietly, and a backup or index refresh that was already running stops cleanly
+within a few seconds, without being reported as failed. Backups started
+explicitly during the pause still run. `boxup resume` starts a backup at once
+if one became due; a pause that simply expires is caught up by the next timer
+run. The desktop panel and scripts use the same `pause_set` request (see
+[UI Protocol](docs/PROTOCOL.md)).
+
 ## Common Commands
 
 ```text

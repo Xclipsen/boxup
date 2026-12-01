@@ -488,6 +488,16 @@ impl Index {
         read_recent_jobs(&self.connect()?, limit)
     }
 
+    /// Forget a job that was stopped on purpose rather than failed, such as
+    /// one interrupted by a pause. Finished jobs are never removed.
+    pub fn discard_running_job(&self, id: i64) -> Result<()> {
+        self.connect()?.execute(
+            "DELETE FROM jobs WHERE id = ?1 AND state = 'running'",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     pub fn last_success_job(&self, kind: &str) -> Result<Option<JobRecord>> {
         read_last_success_job(&self.connect()?, kind)
     }

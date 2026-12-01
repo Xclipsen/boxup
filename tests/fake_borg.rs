@@ -583,6 +583,53 @@ esac
 }
 
 #[tokio::test]
+async fn a_pause_stops_a_running_due_backup_and_skips_the_next_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("fake-borg");
+    let started = temp.path().join("create-started");
+    write_executable(
+        &script,
+        &r#"#!/bin/sh
+set -eu
+cat >/dev/null
+trap 'exit 130' INT TERM
+case "${1:-}:${2:-}" in
+  create:--json) : >'__STARTED__'; while :; do sleep 1; done ;;
+  info:--json) printf '%s\n' '__REPOSITORY_LIST__' ;;
+  *) exit 2 ;;
+esac
+"#
+        .replace("__STARTED__", &started.display().to_string())
+        .replace(
+            "__REPOSITORY_LIST__",
+            include_str!("fixtures/repository-list.json"),
+        ),
+    );
+    let config = fake_config(temp.path(), script);
+    fs::create_dir(temp.path().join("source")).unwrap();
+    let backend = BorgBackend::new(&config);
+    let index = Index::open(&config.index.path).unwrap();
+    let runner = JobRunner::new(&config, &backend, &index);
+
+    let (result, ()) = tokio::join!(runner.backup_if_due(), async {
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        boxup::pause::set_pause(&config.backup.state_dir, 30).unwrap();
+    });
+    let error = result.unwrap_err();
+    assert!(boxup::pause::is_paused(&error), "{error:#}");
+    // Stopped on purpose: no failed attempt remains in the history.
+    assert!(index.recent_jobs(10).unwrap().is_empty());
+
+    // While the pause lasts, the scheduled run skips without starting Borg.
+    fs::remove_file(&started).unwrap();
+    assert!(runner.backup_if_due().await.unwrap().is_none());
+    assert!(!started.exists());
+    assert!(index.recent_jobs(10).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn create_other_warning_codes_remain_errors() {
     for code in [1, 104] {
         let temp = tempfile::tempdir().unwrap();
