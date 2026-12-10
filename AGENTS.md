@@ -336,3 +336,25 @@ evidence without secrets:
 - Restore destination and verified hashes, modes, ownership, and symlink targets.
 - Recovery-bundle hash and successful decryption by independent recipients.
 - Final timer/service state and confirmation that no second writer remains.
+
+# Live Deployments
+
+Boxup is used in production by its author on several hosts. Treat those
+repositories and credentials as real: the development and test rules above apply
+unchanged. Hosts, repository locations, schedules, recovery-bundle locations and
+the manual prune procedure are documented only in the author's private
+infrastructure repository, never in this public repository. Update that
+documentation in the same change when a live profile, key or schedule changes.
+
+- Live hosts keep only append-only routine keys; prune and compact are deliberate
+  manual operations with a separately stored maintenance key.
+- Deploy a new release only from merged `main`: build the package, install it
+  with `apt-get install ./dist/boxup_VERSION-1_amd64.deb`, then run
+  `boxup --config /etc/boxup/HOST.toml doctor` and check the next scheduled run.
+- `dpkg-buildpackage` runs `cargo test`; two restore tests fail when executed as
+  root. Build as root with `DEB_BUILD_OPTIONS=nocheck` only after running the
+  test suite as an unprivileged user (for example `setpriv --reuid=nobody`) on an
+  extracted copy of `dist/boxup-VERSION.tar.gz`.
+- Do not list `/boot/efi` (or any mount point below another source) as a second
+  source: Borg then stores the mount-point directory twice and Boxup refuses to
+  index or restore that archive. Acknowledge such gaps with a literal exclude.
