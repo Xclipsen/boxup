@@ -1,0 +1,11 @@
+[Unit]
+Description=Run weekly Boxup restore rehearsal for %i
+
+[Timer]
+OnCalendar=Wed *-*-* 07:00:00 UTC
+RandomizedDelaySec=1h
+Persistent=true
+Unit=boxup-rehearse@%i.service
+
+[Install]
+WantedBy=timers.target

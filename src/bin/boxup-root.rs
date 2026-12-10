@@ -46,6 +46,8 @@ enum Operation {
         verify_data: bool,
     },
     IndexRefresh,
+    IndexDue,
+    IndexCompact,
     KeyExport,
     Prepare,
     ValidateConfig,
@@ -65,23 +67,43 @@ enum Operation {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    RestoreOriginal {
+    /// Read-only comparison of backup sources with the live mount table.
+    AuditSources {
         #[arg(long)]
-        confirm: String,
-        snapshot: String,
-        #[arg(required = true)]
-        paths: Vec<String>,
+        json: bool,
     },
-    RestoreSafe {
+    /// Read-only health checks; exits non-zero when a check reports an error.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only for the repository: restores a bounded sample into private
+    /// staging, compares it with live files, and removes it again.
+    Rehearse {
+        #[arg(long, default_value_t = boxup::rehearsal::DEFAULT_SAMPLE)]
+        sample: usize,
+        #[arg(long, default_value_t = boxup::rehearsal::DEFAULT_MAX_BYTES)]
+        max_bytes: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Encrypt this profile's recovery material for at least two recipients.
+    RecoveryBundle {
+        #[arg(long = "recipients-file", value_name = "FILE", required = true)]
+        recipients_files: Vec<PathBuf>,
         #[arg(long, value_name = "PATH")]
-        to: PathBuf,
+        out: PathBuf,
+    },
+    /// Print the package lists recorded in one archive's inventory as JSON.
+    PackagesInventory {
         snapshot: String,
-        #[arg(required = true)]
-        paths: Vec<String>,
     },
 }
 
-#[tokio::main]
+/// Scheduled rehearsals queue behind an active backup instead of failing.
+const REHEARSAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+#[tokio::main(worker_threads = 2)]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -105,19 +127,24 @@ async fn run() -> Result<()> {
     let config_path = validate_root_config(&cli.config)?;
     let config = Config::load(&config_path)?;
     config.validate_system_profile(&config_path)?;
+    // Reports inspect credential metadata themselves instead of refusing to run.
+    if matches!(
+        &cli.operation,
+        Operation::AuditSources { .. } | Operation::Doctor { .. }
+    ) {
+        return run_report(&config, &config_path, &cli.operation).await;
+    }
+    if matches!(&cli.operation, Operation::IndexCompact) {
+        let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Exclusive)?;
+        let stats = Index::compact_local(config.index.path.clone()).await?;
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+        return Ok(());
+    }
     validate_system_credentials(&config)?;
     if matches!(&cli.operation, Operation::Init) {
         ensure_new_setup_mode(&config)?;
     }
-    if matches!(
-        &cli.operation,
-        Operation::Init
-            | Operation::Backup { .. }
-            | Operation::Due
-            | Operation::Maintenance { .. }
-            | Operation::Check { .. }
-            | Operation::IndexRefresh
-    ) {
+    if requires_completed_live_validation(&cli.operation) {
         ensure_live_validation_completed(&config)?;
     }
     match &cli.operation {
@@ -137,13 +164,10 @@ async fn run() -> Result<()> {
             return Ok(());
         }
         Operation::Prepare => {
-            Index::open(&config.index.path)?;
+            Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             return Ok(());
         }
         _ => {}
-    }
-    if let Operation::RestoreSafe { to, .. } = &cli.operation {
-        boxup::restore::prepare_safe_restore_target(&config, to)?;
     }
     let mut cancellation = if matches!(
         &cli.operation,
@@ -156,19 +180,46 @@ async fn run() -> Result<()> {
         None
     };
     let backend = BorgBackend::new(&config);
+    if let Operation::PackagesInventory { snapshot } = &cli.operation {
+        // A kept local inventory needs no repository access; otherwise the
+        // inventory is restored from the live-validated archive.
+        let archived = boxup::packages::load_archived(&backend, &config, snapshot).await?;
+        println!("{}", serde_json::to_string(&archived)?);
+        return Ok(());
+    }
+    if matches!(&cli.operation, Operation::IndexDue) {
+        let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
+        JobRunner::new(&config, &backend, &index)
+            .refresh_index_if_needed()
+            .await?;
+        return Ok(());
+    }
+    if matches!(&cli.operation, Operation::Due) && Index::exists(&config.index.path) {
+        let index = Index::open_read_only(&config.index.path)?;
+        if index.last_success("backup")?.is_some_and(|last| {
+            boxup::domain::utc_now() - last
+                < chrono::Duration::hours(config.schedule.due_hours as i64)
+        }) {
+            return Ok(());
+        }
+    }
     if let Some((_, cancel)) = &mut cancellation {
         cancellable_preflight(&backend, cancel).await?;
     } else {
         backend.preflight().await?;
     }
     match cli.operation {
+        Operation::IndexDue => unreachable!("handled before preflight"),
+        Operation::IndexCompact => {
+            unreachable!("local compaction is handled before Borg preflight")
+        }
         Operation::Init => {
             let _lock = LocalLock::acquire(&config.backup.state_dir, LockMode::Exclusive)?;
             backend.init_repository().await?;
             complete_live_validation(&config)?;
         }
         Operation::Backup { progress_json } => {
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             let runner = JobRunner::new(&config, &backend, &index);
             if progress_json {
                 let output = Mutex::new(BufWriter::new(std::io::stdout()));
@@ -200,37 +251,52 @@ async fn run() -> Result<()> {
                         event: BackupProtocolEventKind::Result { snapshot },
                     },
                 )?;
+                // Interactive backups do not run inside a unit with OnSuccess.
+                // Queue the same fixed, coalescing background job without changing timers.
+                let mut command = tokio::process::Command::new("/usr/bin/systemctl");
+                command
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .args(["start", "--no-block"])
+                    .arg(format!("boxup-index-due@{}.service", config.host.id))
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true);
+                if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), command.status()).await,
+                    Ok(Ok(status)) if status.success())
+                {
+                    tracing::warn!(
+                        "backup succeeded but background indexing could not be queued; run boxup index refresh"
+                    );
+                }
             } else {
-                runner.backup().await?;
+                runner.backup_when_idle().await?;
             }
         }
         Operation::Due => {
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             JobRunner::new(&config, &backend, &index)
                 .backup_if_due()
                 .await?;
         }
         Operation::Maintenance { dry_run } => {
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             JobRunner::new(&config, &backend, &index)
                 .prune(dry_run)
                 .await?;
         }
         Operation::Check { verify_data } => {
-            let index = Index::open(&config.index.path)?;
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
             JobRunner::new(&config, &backend, &index)
                 .check(verify_data)
                 .await?;
         }
         Operation::IndexRefresh => {
-            if LocalLock::is_held(&config.backup.state_dir)? {
-                tracing::info!("index refresh skipped because another Boxup operation is active");
-            } else {
-                let index = Index::open(&config.index.path)?;
-                JobRunner::new(&config, &backend, &index)
-                    .refresh_index()
-                    .await?;
-            }
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
+            JobRunner::new(&config, &backend, &index)
+                .refresh_index_when_idle()
+                .await?;
         }
         Operation::KeyExport => {
             let destination = Path::new("/etc/boxup").join(format!("{}.repokey", config.host.id));
@@ -282,40 +348,117 @@ async fn run() -> Result<()> {
         Operation::RestoreOverwrite { snapshot, paths } => {
             boxup::restore::restore_overwrite_root(&backend, &config, &snapshot, &paths).await?;
         }
-        Operation::RestoreOriginal {
-            confirm,
-            snapshot,
-            paths,
+        Operation::Rehearse {
+            sample,
+            max_bytes,
+            json,
         } => {
-            ensure!(
-                confirm == "RESTORE",
-                "original-path restore confirmation did not match"
-            );
-            protect_operation_from_terminal_signals()?;
-            let output = Mutex::new(BufWriter::new(std::io::stdout()));
-            boxup::restore::restore_original_root(&backend, &config, &snapshot, &paths, |event| {
-                let _ = write_json_line(&output, &event);
-            })
+            let index = Index::open_with_limit(&config.index.path, config.index.max_bytes)?;
+            let report = boxup::rehearsal::rehearse(
+                &backend,
+                &config,
+                &index,
+                &boxup::rehearsal::RehearsalOptions {
+                    sample,
+                    max_bytes,
+                    lock_wait: Some(REHEARSAL_LOCK_WAIT),
+                },
+            )
             .await?;
-        }
-        Operation::RestoreSafe {
-            to,
-            snapshot,
-            paths,
-        } => {
-            let plan = boxup::restore::restore(&backend, &config, &snapshot, &paths, &to).await?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "destination": to,
-                    "files": plan.files,
-                    "bytes": plan.bytes,
-                })
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.render_text());
+            }
+            ensure!(
+                report.succeeded(),
+                "restore rehearsal found {} mismatched files",
+                report.mismatches.len()
             );
+        }
+        Operation::RecoveryBundle {
+            recipients_files,
+            out,
+        } => {
+            let summary = boxup::recovery::create_bundle(
+                &backend,
+                &config,
+                &boxup::recovery::BundleRequest {
+                    recipients_files,
+                    out,
+                    owner: invoking_user()?,
+                },
+            )
+            .await?;
+            print!("{}", summary.render_text());
+        }
+        Operation::PackagesInventory { .. } => {
+            unreachable!("package inventories are handled before Borg preflight")
         }
         Operation::Prepare | Operation::ValidateConfig | Operation::PrintSchedule => unreachable!(),
+        Operation::AuditSources { .. } | Operation::Doctor { .. } => {
+            unreachable!("read-only reports are handled before credential validation")
+        }
     }
     Ok(())
+}
+
+/// Never contacts the repository and never reads secret file contents.
+async fn run_report(config: &Config, config_path: &Path, operation: &Operation) -> Result<()> {
+    let audit = boxup::audit::audit_current(config);
+    match operation {
+        Operation::AuditSources { json } => {
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&audit)?);
+            } else {
+                print!("{}", boxup::audit::render_text(&audit));
+            }
+        }
+        Operation::Doctor { json } => {
+            let report = boxup::doctor::run_doctor(&boxup::doctor::DoctorInput {
+                host: &config.host.id,
+                repository_location: &config.repository.location,
+                index_path: &config.index.path,
+                state_dir: &config.backup.state_dir,
+                due_hours: config.schedule.due_hours,
+                backup_timer: boxup::doctor::backup_timer_enabled(&config.host.id).await,
+                profile: Some(boxup::doctor::ProfileInput {
+                    config,
+                    credential_owner: 0,
+                    audit: &audit,
+                }),
+                system_profile: Some(config_path),
+                now: boxup::domain::utc_now(),
+            });
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", boxup::doctor::render_text(&report));
+            }
+            std::io::stdout().flush()?;
+            if report.has_errors() {
+                // The report itself explains the errors; signal them by status only.
+                std::process::exit(1);
+            }
+        }
+        _ => unreachable!("only read-only reports are dispatched here"),
+    }
+    Ok(())
+}
+
+/// Account that started this helper through pkexec or sudo; root otherwise.
+/// It only selects who receives an encrypted recovery bundle and which
+/// recipient files and output directory are acceptable.
+fn invoking_user() -> Result<u32> {
+    for variable in ["PKEXEC_UID", "SUDO_UID"] {
+        if let Some(value) = std::env::var_os(variable) {
+            return value
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .with_context(|| format!("invalid {variable}"));
+        }
+    }
+    Ok(0)
 }
 
 fn write_backup_event(
@@ -323,6 +466,21 @@ fn write_backup_event(
     event: &BackupProtocolEvent,
 ) -> Result<()> {
     write_json_line(output, event)
+}
+
+/// Operations that write the repository or its derived state. Read-only
+/// operations such as listings and rehearsals do not consume the marker.
+fn requires_completed_live_validation(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Init
+            | Operation::Backup { .. }
+            | Operation::Due
+            | Operation::Maintenance { .. }
+            | Operation::Check { .. }
+            | Operation::IndexRefresh
+            | Operation::IndexDue
+    )
 }
 
 fn ensure_live_validation_completed(config: &Config) -> Result<()> {
@@ -394,20 +552,6 @@ fn write_json_line<T: serde::Serialize>(
     serde_json::to_writer(&mut *output, event)?;
     writeln!(output)?;
     output.flush()?;
-    Ok(())
-}
-
-fn protect_operation_from_terminal_signals() -> Result<()> {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    for kind in [
-        SignalKind::interrupt(),
-        SignalKind::terminate(),
-        SignalKind::hangup(),
-    ] {
-        let mut signals = signal(kind)?;
-        tokio::spawn(async move { while signals.recv().await.is_some() {} });
-    }
     Ok(())
 }
 
@@ -513,9 +657,7 @@ fn validate_system_credentials(config: &Config) -> Result<()> {
         secrets.push(path);
     }
     if config.notifications.enabled {
-        if let Some(path) = &config.notifications.discord_webhook_file {
-            secrets.push(path);
-        }
+        secrets.extend(config.notifications.endpoint_files().map(PathBuf::as_path));
     }
     for path in secrets {
         let metadata = path
@@ -546,60 +688,161 @@ mod tests {
     use super::*;
 
     #[test]
-    fn original_restore_accepts_literal_option_shaped_paths() {
+    fn overwrite_restore_accepts_literal_option_shaped_paths() {
         let cli = Cli::try_parse_from([
             "boxup-root",
             "--config",
             "/etc/boxup/desktop.toml",
-            "restore-original",
-            "--confirm",
-            "RESTORE",
+            "restore-overwrite",
             "desktop-archive",
             "--",
             "-literal",
         ])
         .unwrap();
-        let Operation::RestoreOriginal {
-            confirm,
-            snapshot,
-            paths,
-        } = cli.operation
-        else {
-            panic!("restore-original was not parsed");
+        let Operation::RestoreOverwrite { snapshot, paths } = cli.operation else {
+            panic!("restore-overwrite was not parsed");
         };
-        assert_eq!(confirm, "RESTORE");
         assert_eq!(snapshot, "desktop-archive");
         assert_eq!(paths, ["-literal"]);
     }
 
     #[test]
-    fn safe_restore_parses_fixed_destination_and_literal_paths() {
+    fn read_only_reports_are_fixed_operations() {
+        for (operation, expected_json) in [("audit-sources", true), ("doctor", false)] {
+            let mut args = vec![
+                "boxup-root",
+                "--config",
+                "/etc/boxup/desktop.toml",
+                operation,
+            ];
+            if expected_json {
+                args.push("--json");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.operation {
+                Operation::AuditSources { json } | Operation::Doctor { json } => {
+                    assert_eq!(json, expected_json)
+                }
+                _ => panic!("{operation} was not parsed as a report"),
+            }
+        }
+        assert!(
+            Cli::try_parse_from([
+                "boxup-root",
+                "--config",
+                "/etc/boxup/desktop.toml",
+                "doctor",
+                "/etc/shadow",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rehearsal_is_a_fixed_bounded_read_operation() {
         let cli = Cli::try_parse_from([
             "boxup-root",
             "--config",
             "/etc/boxup/desktop.toml",
-            "restore-safe",
-            "--to",
-            "/var/lib/boxup-recovery/desktop/restore-20260728T142305Z",
-            "desktop-archive",
-            "--",
-            "-literal",
+            "rehearse",
         ])
         .unwrap();
-        let Operation::RestoreSafe {
-            to,
-            snapshot,
-            paths,
+        let Operation::Rehearse {
+            sample,
+            max_bytes,
+            json,
         } = cli.operation
         else {
-            panic!("restore-safe was not parsed");
+            panic!("rehearse was not parsed");
         };
-        assert_eq!(
-            to,
-            Path::new("/var/lib/boxup-recovery/desktop/restore-20260728T142305Z")
+        assert_eq!(sample, boxup::rehearsal::DEFAULT_SAMPLE);
+        assert_eq!(max_bytes, boxup::rehearsal::DEFAULT_MAX_BYTES);
+        assert!(!json);
+
+        let cli = Cli::try_parse_from([
+            "boxup-root",
+            "--config",
+            "/etc/boxup/desktop.toml",
+            "rehearse",
+            "--json",
+            "--sample",
+            "5",
+            "--max-bytes",
+            "1024",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.operation,
+            Operation::Rehearse {
+                sample: 5,
+                max_bytes: 1024,
+                json: true
+            }
+        ));
+        assert!(!requires_completed_live_validation(&cli.operation));
+        assert!(requires_completed_live_validation(&Operation::Backup {
+            progress_json: false
+        }));
+        for extra in [["rehearse", "/home"], ["rehearse", "--to"]] {
+            assert!(
+                Cli::try_parse_from(
+                    ["boxup-root", "--config", "/etc/boxup/desktop.toml"]
+                        .into_iter()
+                        .chain(extra)
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_and_package_operations_are_fixed() {
+        let cli = Cli::try_parse_from([
+            "boxup-root",
+            "--config",
+            "/etc/boxup/desktop.toml",
+            "recovery-bundle",
+            "--recipients-file",
+            "/home/user/local.txt",
+            "--recipients-file",
+            "/home/user/offline.txt",
+            "--out",
+            "/home/user/desktop.age",
+        ])
+        .unwrap();
+        let Operation::RecoveryBundle {
+            recipients_files,
+            out,
+        } = cli.operation
+        else {
+            panic!("recovery-bundle was not parsed");
+        };
+        assert_eq!(recipients_files.len(), 2);
+        assert_eq!(out, Path::new("/home/user/desktop.age"));
+        assert!(
+            Cli::try_parse_from([
+                "boxup-root",
+                "--config",
+                "/etc/boxup/desktop.toml",
+                "recovery-bundle",
+                "--out",
+                "/home/user/desktop.age",
+            ])
+            .is_err()
         );
-        assert_eq!(snapshot, "desktop-archive");
-        assert_eq!(paths, ["-literal"]);
+
+        let cli = Cli::try_parse_from([
+            "boxup-root",
+            "--config",
+            "/etc/boxup/desktop.toml",
+            "packages-inventory",
+            "desktop-archive",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.operation,
+            Operation::PackagesInventory { snapshot } if snapshot == "desktop-archive"
+        ));
     }
 
     #[test]
