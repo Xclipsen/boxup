@@ -67,6 +67,7 @@ grep -Fq "'python-pyfuse3'" "$pkgbuild"
 grep -Fq "'sqlite'" "$pkgbuild"
 grep -Fq 'install -Dm755 scripts/setup-profile.sh' "$pkgbuild"
 grep -Fq 'install -Dm755 target/release/boxup-remote' "$pkgbuild"
+# shellcheck disable=SC2016 # a literal "$pkgdir" in the PKGBUILD
 grep -Fq 'install -Dm755 target/release/boxup-session "$pkgdir/usr/lib/boxup/boxup-session"' "$pkgbuild"
 grep -Fq 'docs/PROTOCOL.md' "$pkgbuild"
 grep -Fq 'docs/QUICKSHELL.md' "$pkgbuild"

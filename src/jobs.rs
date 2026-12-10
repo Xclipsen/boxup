@@ -123,9 +123,13 @@ impl<'a, B: Backend + ?Sized> JobRunner<'a, B> {
         let mut reporter = ProgressReporter::new(self.index, job, estimate, &progress);
         reporter.report_phase(BackupPhase::Preparing);
         let mut result = self.backup_inner(&mut reporter, &mut cancel).await;
-        if result.is_err()
-            && let Some(paused) = pause.and_then(PauseWatch::paused)
-        {
+        // No let chain: the MSRV (1.85) predates them.
+        let paused = if result.is_err() {
+            pause.and_then(PauseWatch::paused)
+        } else {
+            None
+        };
+        if let Some(paused) = paused {
             // Interrupted on purpose, not failed: forget the attempt instead
             // of reporting a failure, so the next run after the pause
             // simply starts again.

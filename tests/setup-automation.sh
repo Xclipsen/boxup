@@ -416,7 +416,14 @@ env BOXUP_TEST_CONCURRENT_ON="enable --now $index" sh "$helper" "$profile" enabl
 }
 concurrent=$(cat "$BOXUP_TEST_CONCURRENT_PID")
 tries=0
-while kill -0 "$concurrent" 2>/dev/null; do
+# The fake systemctl exits before the disable it started, so the disable is
+# reparented. A container's PID 1 (`tail -f /dev/null` in CI) never reaps it,
+# and kill -0 still finds the zombie: a zombie counts as finished.
+running() {
+  kill -0 "$1" 2>/dev/null || return 1
+  [ "$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -c1)" != Z ]
+}
+while running "$concurrent"; do
   tries=$((tries + 1))
   if [ "$tries" -gt 300 ]; then
     printf '%s\n' 'The concurrent disable did not finish.' >&2
