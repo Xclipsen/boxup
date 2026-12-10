@@ -38,7 +38,7 @@ cmp -s "$archive.sha256" "$second_dir/boxup-0.3.1.tar.gz.sha256"
 (cd "$first_dir" && sha256sum -c boxup-0.3.1.tar.gz.sha256)
 
 tar -tzf "$archive" >"$listing"
-if grep -Eq '^boxup-0\.2\.0/(target|dist|scripts/__pycache__)/|\.py[co]$|^boxup-0\.2\.0/packaging/arch/(pkg|src)/' "$listing"; then
+if grep -Eq '^boxup-0\.3\.1/(target|dist|scripts/__pycache__)/|\.py[co]$|^boxup-0\.3\.1/packaging/arch/(pkg|src)/' "$listing"; then
   printf '%s\n' 'Source archive contains generated build artifacts.' >&2
   exit 1
 fi
@@ -58,7 +58,7 @@ grep -Fqx 'boxup-0.3.1/AGENTS.md' "$listing"
 grep -Fqx 'boxup-0.3.1/SECURITY.md' "$listing"
 grep -Fqx 'boxup-0.3.1/docs/PROTOCOL.md' "$listing"
 grep -Fqx 'boxup-0.3.1/src/bin/boxup-session.rs' "$listing"
-grep -Eq '^boxup-0\.2\.0/vendor/[^/]+/Cargo\.toml$' "$listing"
+grep -Eq '^boxup-0\.3\.1/vendor/[^/]+/Cargo\.toml$' "$listing"
 tar -C "$extract_dir" -xzf "$archive"
 mkdir "$work_dir/cargo-home" "$work_dir/target"
 CARGO_HOME="$work_dir/cargo-home" CARGO_TARGET_DIR="$work_dir/target" \
