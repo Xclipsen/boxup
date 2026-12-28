@@ -621,7 +621,7 @@ pub(crate) mod tests {
     fn classifies_sources_and_nested_skipped_and_uncovered_mounts() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        for directory in ["srv/data", "home/la"] {
+        for directory in ["srv/data", "home/alice"] {
             fs::create_dir_all(root.join(directory)).unwrap();
         }
         std::os::unix::fs::symlink("/elsewhere", root.join("srv/link")).unwrap();
@@ -664,7 +664,7 @@ pub(crate) mod tests {
                 "btrfs",
                 "rw,subvolid=257,subvol=/@home",
             ),
-            ("0:50", "/", "/home/la/My Share", "nfs4", "rw"),
+            ("0:50", "/", "/home/alice/My Share", "nfs4", "rw"),
             (
                 "0:35",
                 "/@index",
@@ -675,7 +675,7 @@ pub(crate) mod tests {
         ]);
         let mut config = config_with_sources(vec![
             "/srv/data".into(),
-            "/home/la".into(),
+            "/home/alice".into(),
             "/srv/missing".into(),
             "/srv/link".into(),
         ]);
@@ -714,7 +714,7 @@ pub(crate) mod tests {
         assert_eq!(pkg.category, MountCategory::Excluded);
         assert_eq!(pkg.excluded_by.as_deref(), Some("pp:var/cache/pacman/pkg"));
         assert_eq!(finding(&audit, "/home").category, MountCategory::Partial);
-        let share = finding(&audit, "/home/la/My Share");
+        let share = finding(&audit, "/home/alice/My Share");
         assert_eq!(share.category, MountCategory::Ignored);
         assert_eq!(share.reason, Some(IgnoreReason::Network));
         assert_eq!(finding(&audit, "/proc").reason, Some(IgnoreReason::Pseudo));
@@ -759,7 +759,7 @@ pub(crate) mod tests {
         assert_eq!(category("/var/cache/pacman/pkg"), MountCategory::Skipped);
         assert_eq!(category("/boot"), MountCategory::Skipped);
         assert_eq!(category("/proc"), MountCategory::Ignored);
-        assert_eq!(category("/run/media/la/My Disk"), MountCategory::Ignored);
+        assert_eq!(category("/run/media/alice/My Disk"), MountCategory::Ignored);
         assert_eq!(audit.severity, Severity::Warn);
 
         let mut config = config_with_sources(vec!["/var".into()]);

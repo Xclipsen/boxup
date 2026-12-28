@@ -159,10 +159,10 @@ Create `~/.config/boxup-shell/hosts.json` on the Omarchy desktop with mode 0600:
     { "id": "local", "label": "Desktop", "type": "local",
       "system_profile": "/etc/boxup/desktop.toml",
       "restore_home": "/home/alice" },
-    { "id": "ionos", "label": "IONOS", "type": "ssh",
+    { "id": "server", "label": "Server", "type": "ssh",
       "target": "root@example.invalid", "port": 22,
-      "identity_file": "/home/alice/.ssh/boxup-ionos",
-      "known_hosts": "/home/alice/.ssh/boxup-ionos-known-hosts",
+      "identity_file": "/home/alice/.ssh/boxup-server",
+      "known_hosts": "/home/alice/.ssh/boxup-server-known-hosts",
       "profile": "vps", "restore_home": "/root", "enabled": true }
   ]
 }

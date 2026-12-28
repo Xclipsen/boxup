@@ -419,7 +419,7 @@ Restores still revalidate everything live.
 
 ## Restoring Into A Fresh System
 
-Read the fresh-system runbook in [AGENTS.md](../AGENTS.md) first. In short:
+Read the fresh-system runbook in [ADOPTION.md](ADOPTION.md) first. In short:
 
 1. Install Borg 1.4 and Boxup; recover the credentials (for example from a
    verified recovery bundle) and provision the original profile with

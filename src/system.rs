@@ -988,7 +988,7 @@ pub(crate) mod tests {
 73 43 0:56 / /tmp rw,nosuid,nodev shared:175 - tmpfs tmpfs rw,size=16389256k
 68 43 259:1 / /boot rw,relatime shared:170 - vfat /dev/nvme0n1p1 rw,fmask=0077,dmask=0077
 612 52 0:84 / /run/user/1000/gvfs rw,nosuid,nodev,relatime shared:661 - fuse.gvfsd-fuse gvfsd-fuse rw,user_id=1000
-737 52 8:1 / /run/media/la/My\\040Disk rw,nosuid,nodev,relatime shared:691 - ntfs3 /dev/sda1 rw,uid=1000
+737 52 8:1 / /run/media/alice/My\\040Disk rw,nosuid,nodev,relatime shared:691 - ntfs3 /dev/sda1 rw,uid=1000
 ";
 
     #[derive(Default)]
@@ -1050,7 +1050,7 @@ pub(crate) mod tests {
         let mut text = DESKTOP_MOUNTINFO.to_owned();
         text.push_str("not a mount line\n");
         text.push_str(
-            "90 41 0:35 /@home/la/shared /srv/shared rw,relatime master:3 shared:7 - btrfs /dev/mapper/root rw,subvolid=257,subvol=/@home\n",
+            "90 41 0:35 /@home/alice/shared /srv/shared rw,relatime master:3 shared:7 - btrfs /dev/mapper/root rw,subvolid=257,subvol=/@home\n",
         );
         text.push_str("91 43 0:60 / /boot rw,relatime - ext4 /dev/sdb1 rw\n");
         let table = MountTable::parse(text.as_bytes());
@@ -1071,7 +1071,7 @@ pub(crate) mod tests {
             .iter()
             .find(|entry| entry.source == "/dev/sda1")
             .unwrap();
-        assert_eq!(removable.target, Path::new("/run/media/la/My Disk"));
+        assert_eq!(removable.target, Path::new("/run/media/alice/My Disk"));
         assert_eq!(ignore_reason(removable), Some(IgnoreReason::Removable));
         let shared = table
             .entries
@@ -1092,7 +1092,7 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(
-            table.containing(Path::new("/home/la")).unwrap().target,
+            table.containing(Path::new("/home/alice")).unwrap().target,
             Path::new("/home")
         );
         assert_eq!(
@@ -1196,7 +1196,7 @@ pub(crate) mod tests {
                 "/var/cache/pacman/pkg",
                 "/home",
                 "/boot",
-                "/run/media/la/My Disk"
+                "/run/media/alice/My Disk"
             ]
         );
         assert_eq!(mounts[1].subvolume.as_deref(), Some("/@log"));

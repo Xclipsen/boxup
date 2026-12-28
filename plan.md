@@ -457,7 +457,7 @@ Offen:
    - Items einzeln mit Undo wiederherstellen.
 
    Kein `init`, keine Timer. Die Uebernahme als neuer Writer bleibt ein
-   bewusster CLI-Ablauf laut AGENTS.md.
+   bewusster CLI-Ablauf laut docs/ADOPTION.md.
 3. Home-Remapping: `home/ALT/...` wird auf das konfigurierte Restore-Home
    abgebildet, mit Besitzer-Mapping. Nur fuer Pfade unter dem archivierten Home,
    nie fuer Systempfade.
