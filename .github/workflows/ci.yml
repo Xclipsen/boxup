@@ -1,7 +1,9 @@
 name: CI
 
+# Pull requests stay for Dependabot and outside contributors; own work does not wait for them.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
