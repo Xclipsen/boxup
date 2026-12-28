@@ -768,11 +768,11 @@ mod tests {
     fn parent_restore_selection_supersedes_selected_descendants() {
         assert_eq!(
             minimal_restore_paths(vec![
-                "home/la/.config/hypr/hyprland.conf".into(),
-                "home/la/.config/hypr".into(),
-                "home/la/Documents".into(),
+                "home/alice/.config/hypr/hyprland.conf".into(),
+                "home/alice/.config/hypr".into(),
+                "home/alice/Documents".into(),
             ]),
-            ["home/la/.config/hypr", "home/la/Documents"]
+            ["home/alice/.config/hypr", "home/alice/Documents"]
         );
     }
 
