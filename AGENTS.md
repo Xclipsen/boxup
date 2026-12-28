@@ -39,14 +39,16 @@
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked                 # not as root, see Live Deployments
-sh scripts/verify-packaging.sh      # after changes to packaging/, scripts/ or shipped files
-sh scripts/verify-source-archive.sh # after changes to the source archive's file list
+# after changes to packaging/, scripts/ or the list of shipped files:
+sh scripts/prepare-arch-package.sh && sh scripts/verify-packaging.sh
+sh scripts/verify-source-archive.sh
 ```
 
-Rust 1.85 is the oldest supported version (`Cargo.toml`). CI repeats all of this,
-the Arch and Ubuntu packages included. A new shipped file goes into
-`scripts/make-source-archive.sh`, `packaging/arch/PKGBUILD` and
-`packaging/debian/debian/rules`.
+`prepare-arch-package.sh` rewrites the checksum in `packaging/arch/PKGBUILD`;
+leave that change out of a pull request. Rust 1.85 is the oldest supported version
+(`Cargo.toml`). CI repeats all of this and builds the Arch and Ubuntu packages. A
+new shipped file goes into `scripts/make-source-archive.sh`,
+`packaging/arch/PKGBUILD` and `packaging/debian/debian/rules`.
 
 # Code Map
 
