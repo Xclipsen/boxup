@@ -407,7 +407,7 @@ directory. Store copies away from the machine and the repository and verify each
 recipient.
 
 On a reinstalled machine, reconnect the existing repository as described in the
-runbook in [AGENTS.md](AGENTS.md) and [Restore And Recovery](docs/RESTORE.md),
+runbook in [docs/ADOPTION.md](docs/ADOPTION.md) and [Restore And Recovery](docs/RESTORE.md),
 then restore items one at a time. `boxup packages diff ARCHIVE --write` writes a
 reviewable package script to `~/Restored/Boxup/HOST/`; Boxup installs nothing.
 When your user name changed, an administrator restore maps the old home:
@@ -631,7 +631,8 @@ pkexec /usr/bin/boxup --config /etc/boxup/HOST.toml audit docker --json
 - Routine backup keys can be append-only; maintenance keys are separate.
 - Packages install immutable files only and never enable services automatically.
 
-Detailed operational constraints are in [AGENTS.md](AGENTS.md), recovery behavior
+Detailed operational constraints are in [AGENTS.md](AGENTS.md), adopting or
+recovering a machine is in [docs/ADOPTION.md](docs/ADOPTION.md), recovery behavior
 is documented in [docs/RESTORE.md](docs/RESTORE.md), and security reports follow
 [SECURITY.md](SECURITY.md).
 

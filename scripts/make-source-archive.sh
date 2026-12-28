@@ -51,6 +51,7 @@ AGENTS.md
 LICENSE
 README.md
 SECURITY.md
+docs/ADOPTION.md
 docs/RESTORE.md
 docs/QUICKSHELL.md
 docs/PROTOCOL.md
