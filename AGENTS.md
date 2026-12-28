@@ -33,6 +33,40 @@
 - Do not claim application consistency without a tested application-aware dump or
   quiesce procedure and a successful restore rehearsal.
 
+# Build And Test
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked                 # not as root, see Live Deployments
+sh scripts/verify-packaging.sh      # after changes to packaging/, scripts/ or shipped files
+sh scripts/verify-source-archive.sh # after changes to the source archive's file list
+```
+
+Rust 1.85 is the oldest supported version (`Cargo.toml`). CI repeats all of this,
+the Arch and Ubuntu packages included. A new shipped file goes into
+`scripts/make-source-archive.sh`, `packaging/arch/PKGBUILD` and
+`packaging/debian/debian/rules`.
+
+# Code Map
+
+- `src/bin/boxup.rs`: the CLI. `boxup-root.rs`: the fixed root helper.
+  `boxup-session.rs` and `boxup-remote.rs`: the brokers for the desktop plugin
+  (`src/broker/`, protocol in `docs/PROTOCOL.md`).
+- `src/config.rs`: the profile. `src/borg.rs` and `src/backend.rs`: running Borg.
+  `src/jobs.rs`: backup, maintenance, checks and the lock.
+- `src/restore/`: live-validated restores and undo. `src/items/`: restore items.
+  `src/index/`: the SQLite browsing cache. `src/recovery.rs`, `src/rehearsal.rs`:
+  recovery bundles and restore rehearsals.
+- `packaging/`: Arch, Debian, systemd and polkit files. `scripts/setup-*.sh` are
+  installed as root helpers in `/usr/lib/boxup`.
+
+# New Machines And Recovery
+
+Before installing Boxup on another machine, reconnecting an existing repository or
+restoring into a fresh system, follow `docs/ADOPTION.md`, including its questions
+to the user. Never run `boxup init` for an existing repository.
+
 # Live Deployments
 
 Boxup is used in production by its author on several hosts. Treat those

@@ -275,8 +275,9 @@ Before initialization:
    authorization without modifying unrelated authorized keys.
 3. Audit all persistent data, filesystem boundaries, symlinks, exclusions,
    databases, containers, services, VMs, and available staging space.
-4. Validate the final profile and provision it with `setup-profile` while timers
-   remain disabled.
+4. Validate the final profile and provision it with `setup-profile`, with `new` as
+   its last argument, while timers remain disabled. Without it the helper assumes
+   `reconnect` and `boxup init` refuses.
 5. Prove the exact repository target is missing and unambiguous. Only then may an
    explicitly authorized new deployment run `boxup init`.
 6. Export the encrypted Borg repokey immediately, create an encrypted versioned
